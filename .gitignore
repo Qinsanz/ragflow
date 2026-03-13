@@ -228,6 +228,9 @@ internal/cpp/cmake-build-debug/
 # Trae IDE config
 .trae/
 
+# Claude Code IDE
+.claude/
+
 # Go server build output
 bin/*
 !bin/.gitkeep

@@ -2,6 +2,7 @@ import message from '@/components/ui/message';
 import { Authorization } from '@/constants/authorization';
 import { ResponseType } from '@/interfaces/database/base';
 import i18n from '@/locales/config';
+import { getApiBaseUrl } from '@/utils/app-config';
 import { getAuthorization } from '@/utils/authorization-util';
 import notification from '@/utils/notification';
 import { RequestMethod, extend } from 'umi-request';
@@ -87,8 +88,23 @@ request.interceptors.request.use((url: string, options: any) => {
   // Add tenant parameters to data
   const dataWithTenantParams = addTenantParams(data, url);
 
+  // 如果是相对路径且不是 /conf.json，则添加 API base URL
+  let finalUrl = url;
+  if (
+    !url.startsWith('http') &&
+    !url.startsWith('//') &&
+    url !== '/conf.json'
+  ) {
+    const apiBaseUrl = getApiBaseUrl();
+    if (apiBaseUrl) {
+      // 确保 url 以 / 开头
+      const normalizedUrl = url.startsWith('/') ? url : `/${url}`;
+      finalUrl = `${apiBaseUrl}${normalizedUrl}`;
+    }
+  }
+
   return {
-    url,
+    url: finalUrl,
     options: {
       ...options,
       data: dataWithTenantParams,

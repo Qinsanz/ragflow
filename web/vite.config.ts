@@ -29,6 +29,7 @@ const inspectorBabelPlugin = (): import('vite').Plugin => ({
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
+  const apiBaseUrl = env.VITE_API_BASE_URL || 'http://192.168.0.234:29080';
 
   return {
     plugins: [
@@ -87,12 +88,12 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         '/api/v1/admin': {
-          target: 'http://192.168.0.234:29080/',
+          target: apiBaseUrl,
           changeOrigin: true,
           ws: true,
         },
         '/api': {
-          target: 'http://192.168.0.234:29080/',
+          target: apiBaseUrl,
           changeOrigin: true,
           ws: true,
         },
@@ -112,9 +113,14 @@ export default defineConfig(({ mode }) => {
         //           ws: true,
         //         },
         '/v1': {
-          target: 'http://192.168.0.234:29080/',
+          target: apiBaseUrl,
           changeOrigin: true,
           ws: true,
+        },
+        '/conf.json': {
+          target: 'http://localhost:9222',
+          changeOrigin: true,
+          bypass: () => '/src/conf.json',
         },
       },
     },

@@ -1,4 +1,5 @@
 import { Authorization, Token, UserInfo } from '@/constants/authorization';
+import { getApiToken } from '@/utils/app-config';
 const KeySet = [Authorization, Token, UserInfo];
 
 const storage = {
@@ -47,8 +48,8 @@ const storage = {
 };
 
 export const getAuthorization = () => {
-  // Fixed token for embedding
-  return 'Bearer ragflow-DnEYq5R0mwy4ecrATy7s9TuHS3grtU7cDEP9Lvy8gzY';
+  // Fixed token for embedding - loaded from conf.json
+  return getApiToken();
 };
 
 export default storage;
