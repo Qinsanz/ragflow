@@ -2,10 +2,7 @@ import message from '@/components/ui/message';
 import { Authorization } from '@/constants/authorization';
 import { ResponseType } from '@/interfaces/database/base';
 import i18n from '@/locales/config';
-import authorizationUtil, {
-  getAuthorization,
-  redirectToLogin,
-} from '@/utils/authorization-util';
+import { getAuthorization } from '@/utils/authorization-util';
 import notification from '@/utils/notification';
 import { RequestMethod, extend } from 'umi-request';
 import { convertTheKeysOfTheObjectToSnake } from './common-util';
@@ -112,7 +109,7 @@ request.interceptors.response.use(async (response: Response, options) => {
     message.error(RetcodeMessage[response?.status as ResultCode]);
   }
 
-  // Handle HTTP 401
+  // Handle HTTP 401 - disabled for embedded mode with fixed token
   if (response?.status === 401) {
     if (!isRedirecting) {
       isRedirecting = true;
@@ -128,8 +125,8 @@ request.interceptors.response.use(async (response: Response, options) => {
         description: messageText,
         duration: 3,
       });
-      authorizationUtil.removeAll();
-      redirectToLogin();
+      // authorizationUtil.removeAll();
+      // redirectToLogin();
     }
 
     return response;
@@ -152,6 +149,7 @@ request.interceptors.response.use(async (response: Response, options) => {
   if (data?.code === 100) {
     message.error(data?.message);
   } else if (data?.code === 401) {
+    // Disabled for embedded mode with fixed token
     if (!isRedirecting) {
       isRedirecting = true;
       notification.error({
@@ -159,11 +157,11 @@ request.interceptors.response.use(async (response: Response, options) => {
         description: data?.message,
         duration: 3,
       });
-      authorizationUtil.removeAll();
-      redirectToLogin();
+      // authorizationUtil.removeAll();
+      // redirectToLogin();
     }
-    authorizationUtil.removeAll();
-    redirectToLogin();
+    // authorizationUtil.removeAll();
+    // redirectToLogin();
   } else if (data?.code !== 0) {
     notification.error({
       message: `${i18n.t('message.hint')} : ${data?.code}`,

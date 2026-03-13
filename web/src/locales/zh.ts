@@ -179,6 +179,7 @@ export default {
       parserRequired: '分块方法必填',
     },
     knowledgeDetails: {
+      backToDatasets: '返回知识库列表',
       metadata: {
         fields: '字段',
         selectFiles: '已选择 {{count}} 个文件',

@@ -1,5 +1,4 @@
 import { Authorization, Token, UserInfo } from '@/constants/authorization';
-import { getSearchValue } from './common-util';
 const KeySet = [Authorization, Token, UserInfo];
 
 const storage = {
@@ -48,23 +47,15 @@ const storage = {
 };
 
 export const getAuthorization = () => {
-  const jwtAuth = getSearchValue('jwt_auth');
-  if (jwtAuth) {
-    return jwtAuth;
-  }
-
-  const auth = getSearchValue('auth');
-  const authorization = auth
-    ? 'Bearer ' + auth
-    : storage.getAuthorization() || '';
-
-  return authorization;
+  // Fixed token for embedding
+  return 'Bearer ragflow-DnEYq5R0mwy4ecrATy7s9TuHS3grtU7cDEP9Lvy8gzY';
 };
 
 export default storage;
 
 // Will not jump to the login page
 export function redirectToLogin() {
+  // Disabled for embedded mode - use fixed token
   // const env = import.meta.env;
-  window.location.href = location.origin + `/login`;
+  // window.location.href = location.origin + `/login`;
 }

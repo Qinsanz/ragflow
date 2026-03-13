@@ -1,7 +1,7 @@
 import { AgentCategory, AgentQuery } from '@/constants/agent';
 import { NavigateToDataflowResultProps } from '@/pages/dataflow-result/interface';
 import { Routes } from '@/routes';
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 
 export enum QueryStringMap {
@@ -9,52 +9,75 @@ export enum QueryStringMap {
   id = 'id',
 }
 
+// Helper to add embed param to URL if needed
+const withEmbed = (url: string, isEmbedMode: boolean): string => {
+  if (!isEmbedMode) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}embed=true`;
+};
+
 export const useNavigatePage = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { id } = useParams();
 
+  // Check if embed mode is active
+  const isEmbedMode = useMemo(
+    () => searchParams.get('embed') === 'true',
+    [searchParams],
+  );
+
   const navigateToDatasetList = useCallback(
     ({ isCreate = false }: { isCreate?: boolean }) => {
       if (isCreate) {
-        navigate(Routes.Datasets + '?isCreate=true');
+        navigate(withEmbed(Routes.Datasets + '?isCreate=true', isEmbedMode));
       } else {
-        navigate(Routes.Datasets);
+        navigate(withEmbed(Routes.Datasets, isEmbedMode));
       }
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
 
   const navigateToMemoryList = useCallback(
     ({ isCreate = false }: { isCreate?: boolean }) => {
       if (isCreate) {
-        navigate(Routes.Memories + '?isCreate=true');
+        navigate(withEmbed(Routes.Memories + '?isCreate=true', isEmbedMode));
       } else {
-        navigate(Routes.Memories);
+        navigate(withEmbed(Routes.Memories, isEmbedMode));
       }
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
 
   const navigateToDataset = useCallback(
     (id: string) => () => {
       // navigate(`${Routes.DatasetBase}${Routes.DataSetOverview}/${id}`);
-      navigate(`${Routes.Dataset}/${id}`);
+      navigate(withEmbed(`${Routes.Dataset}/${id}`, isEmbedMode));
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
   const navigateToDatasetOverview = useCallback(
     (id: string) => () => {
-      navigate(`${Routes.DatasetBase}${Routes.DataSetOverview}/${id}`);
+      navigate(
+        withEmbed(
+          `${Routes.DatasetBase}${Routes.DataSetOverview}/${id}`,
+          isEmbedMode,
+        ),
+      );
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
 
   const navigateToDataFile = useCallback(
     (id: string) => () => {
-      navigate(`${Routes.DatasetBase}${Routes.DatasetBase}/${id}`);
+      navigate(
+        withEmbed(
+          `${Routes.DatasetBase}${Routes.DatasetBase}/${id}`,
+          isEmbedMode,
+        ),
+      );
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
 
   const navigateToHome = useCallback(() => {
@@ -133,11 +156,14 @@ export const useNavigatePage = () => {
   const navigateToChunkParsedResult = useCallback(
     (id: string, knowledgeId?: string) => () => {
       navigate(
-        `${Routes.ParsedResult}/chunks?id=${knowledgeId}&doc_id=${id}`,
+        withEmbed(
+          `${Routes.ParsedResult}/chunks?id=${knowledgeId}&doc_id=${id}`,
+          isEmbedMode,
+        ),
         // `${Routes.DataflowResult}?id=${knowledgeId}&doc_id=${id}&type=chunk`,
       );
     },
-    [navigate],
+    [navigate, isEmbedMode],
   );
 
   const getQueryString = useCallback(
@@ -159,7 +185,10 @@ export const useNavigatePage = () => {
   const navigateToChunk = useCallback(
     (route: Routes) => {
       navigate(
-        `${route}/${id}?${QueryStringMap.KnowledgeId}=${getQueryString(QueryStringMap.KnowledgeId)}`,
+        withEmbed(
+          `${route}/${id}?${QueryStringMap.KnowledgeId}=${getQueryString(QueryStringMap.KnowledgeId)}`,
+          isEmbedMode,
+        ),
       );
     },
     [getQueryString, id, navigate],

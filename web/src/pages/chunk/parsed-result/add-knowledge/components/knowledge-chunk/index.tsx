@@ -37,6 +37,7 @@ import {
 } from '@/hooks/logic-hooks/navigate-hooks';
 import { useFetchKnowledgeBaseConfiguration } from '@/hooks/use-knowledge-request';
 import { LucideArrowBigLeft } from 'lucide-react';
+import { useSearchParams } from 'react-router';
 import styles from './index.module.less';
 
 const Chunk = () => {
@@ -72,6 +73,8 @@ const Chunk = () => {
   const { navigateToDataFile, getQueryString, navigateToDatasetList } =
     useNavigatePage();
   const fileUrl = useGetDocumentUrl(false);
+  const [searchParams] = useSearchParams();
+  const isEmbedMode = searchParams.get('embed') === 'true';
   useEffect(() => {
     setChunkList(data);
   }, [data]);
@@ -176,17 +179,32 @@ const Chunk = () => {
 
   return (
     <main className="h-dvh flex flex-col">
-      <PageHeader>
-        <Button
-          variant="outline"
-          onClick={navigateToDataFile(
-            getQueryString(QueryStringMap.id) as string,
-          )}
-        >
-          <LucideArrowBigLeft />
-          {t('common.back')}
-        </Button>
-      </PageHeader>
+      {!isEmbedMode && (
+        <PageHeader>
+          <Button
+            variant="outline"
+            onClick={navigateToDataFile(
+              getQueryString(QueryStringMap.id) as string,
+            )}
+          >
+            <LucideArrowBigLeft />
+            {t('common.back')}
+          </Button>
+        </PageHeader>
+      )}
+      {isEmbedMode && (
+        <div className="px-5 pt-4">
+          <Button
+            variant="outline"
+            onClick={navigateToDataFile(
+              getQueryString(QueryStringMap.id) as string,
+            )}
+          >
+            <LucideArrowBigLeft />
+            {t('common.back')}
+          </Button>
+        </div>
+      )}
 
       <Card className="mx-5 mb-5 flex-1 h-0 p-0 bg-transparent shadow-none">
         <CardContent className="p-0 h-full flex flex-row divide-x-0.5 rtl:divide-x-reverse">

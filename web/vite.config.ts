@@ -87,32 +87,32 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         '/api/v1/admin': {
-          target: 'http://127.0.0.1:9381/',
+          target: 'http://192.168.0.234:29080/',
           changeOrigin: true,
           ws: true,
         },
         '/api': {
-          target: 'http://127.0.0.1:9380/',
+          target: 'http://192.168.0.234:29080/',
           changeOrigin: true,
           ws: true,
         },
         //         '/v1/system/config': {
-        //           target: 'http://127.0.0.1:9382/',
+        //           target: 'http://192.168.0.234:2908/',
         //           changeOrigin: true,
         //           ws: true,
         //         },
         //         '/v1/user/login': {
-        //           target: 'http://127.0.0.1:9382/',
+        //           target: 'http://192.168.0.234:2908/',
         //           changeOrigin: true,
         //           ws: true,
         //         },
         //         '/v1/user/logout': {
-        //           target: 'http://127.0.0.1:9382/',
+        //           target: 'http://192.168.0.234:2908/',
         //           changeOrigin: true,
         //           ws: true,
         //         },
         '/v1': {
-          target: 'http://127.0.0.1:9380/',
+          target: 'http://192.168.0.234:29080/',
           changeOrigin: true,
           ws: true,
         },

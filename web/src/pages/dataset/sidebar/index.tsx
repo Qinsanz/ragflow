@@ -4,6 +4,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
+  LucideArrowLeft,
   LucideFolderOpen,
   LucideLogs,
   LucideSettings,
@@ -22,7 +23,7 @@ import { cn, formatBytes } from '@/lib/utils';
 import { Routes } from '@/routes';
 import { formatPureDate } from '@/utils/date';
 
-import { useParams } from 'react-router';
+import { useParams, useSearchParams } from 'react-router';
 
 type PropType = {
   refreshCount?: number;
@@ -31,10 +32,19 @@ type PropType = {
 export function SideBar({ refreshCount }: PropType) {
   const pathName = useSecondPathName();
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
+  const isEmbedMode = searchParams.get('embed') === 'true';
   // refreshCount: be for avatar img sync update on top left
   const { data } = useFetchKnowledgeBaseConfiguration({ refreshCount });
   const { data: routerData } = useFetchKnowledgeGraph();
   const { t } = useTranslation();
+
+  // Helper to add embed param to URL if needed
+  const withEmbed = (url: string): string => {
+    if (!isEmbedMode) return url;
+    const separator = url.includes('?') ? '&' : '?';
+    return `${url}${separator}embed=true`;
+  };
 
   const items = useMemo(() => {
     const list = [
@@ -73,8 +83,23 @@ export function SideBar({ refreshCount }: PropType) {
 
   return (
     <aside className="flex flex-col w-64 relative">
+      {isEmbedMode && (
+        <div className="px-5 pt-4">
+          <Button
+            asLink
+            variant="ghost"
+            className="w-full justify-start gap-2 px-3 h-10 text-base text-text-secondary hover:text-text-primary"
+            to={withEmbed(Routes.Datasets)}
+          >
+            <LucideArrowLeft className="size-[1em]" />
+            <span>
+              {t('knowledgeDetails.backToDatasets') || '返回知识库列表'}
+            </span>
+          </Button>
+        </div>
+      )}
       <header
-        className="px-5 pb-4 grid grid-cols-[auto_1fr] grid-rows-[auto_auto] gap-x-3"
+        className="px-5 pb-4 pt-4 grid grid-cols-[auto_1fr] grid-rows-[auto_auto] gap-x-3"
         style={{
           gridTemplateAreas: '"avatar title" "avatar stats"',
         }}
@@ -125,7 +150,7 @@ export function SideBar({ refreshCount }: PropType) {
                     'justify-start gap-2.5 px-3 relative h-10 text-base',
                     active && 'bg-bg-card text-text-primary',
                   )}
-                  to={`${Routes.DatasetBase}${item.key}/${id}`}
+                  to={withEmbed(`${Routes.DatasetBase}${item.key}/${id}`)}
                 >
                   {item.icon}
                   <span>{item.label}</span>

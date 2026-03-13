@@ -209,6 +209,7 @@ Example: A 1 KB message with 1024-dim embedding uses ~9 KB. The 5 MB default lim
       parserRequired: 'Chunk method is required',
     },
     knowledgeDetails: {
+      backToDatasets: 'Back to datasets',
       metadata: {
         fields: 'fields',
         selectFiles: 'Selected {{count}} files',
