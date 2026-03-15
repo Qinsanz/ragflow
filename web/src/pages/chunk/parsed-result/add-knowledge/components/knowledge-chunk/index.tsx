@@ -209,7 +209,11 @@ const Chunk = () => {
       <Card className="mx-5 mb-5 flex-1 h-0 p-0 bg-transparent shadow-none">
         <CardContent className="p-0 h-full flex flex-row divide-x-0.5 rtl:divide-x-reverse">
           <article className="w-2/5 flex flex-col">
-            <DocumentHeader className="flex-0 p-5 pb-0" {...documentInfo} />
+            <DocumentHeader
+              className="flex-0 p-5 pb-0"
+              {...documentInfo}
+              tags={documentInfo?.tags}
+            />
 
             <div className="flex-1 h-0 p-5 pt-2.5">
               <DocumentPreview

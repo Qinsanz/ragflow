@@ -48,15 +48,25 @@ const storage = {
 };
 
 export const getAuthorization = () => {
-  // Fixed token for embedding - loaded from conf.json
-  return getApiToken();
+  // 如果配置了 apiToken，使用 apiToken（嵌入模式）
+  // 否则从 localStorage 获取用户登录的 token
+  const apiToken = getApiToken();
+  if (apiToken) {
+    return apiToken;
+  }
+  return storage.getAuthorization();
 };
 
 export default storage;
 
 // Will not jump to the login page
 export function redirectToLogin() {
-  // Disabled for embedded mode - use fixed token
-  // const env = import.meta.env;
-  // window.location.href = location.origin + `/login`;
+  // 如果配置了 apiToken，说明是嵌入模式，不跳转到登录页
+  const apiToken = getApiToken();
+  if (apiToken) {
+    return;
+  }
+  // 否则跳转到登录页
+  const env = import.meta.env;
+  window.location.href = location.origin + `/login`;
 }

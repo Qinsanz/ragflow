@@ -13,6 +13,7 @@ import {
   LucideCircleX,
   LucideCylinder,
   LucidePlayCircle,
+  LucideTags,
   LucideToggleLeft,
   LucideToggleRight,
   LucideTrash2,
@@ -21,6 +22,7 @@ import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { DocumentType, RunningStatus } from './constant';
+import { useBulkEditTags } from './use-bulk-edit-tags';
 
 export function useBulkOperateDataset({
   rowSelection,
@@ -39,6 +41,13 @@ export function useBulkOperateDataset({
   const { setDocumentStatus } = useSetDocumentStatus();
   const { removeDocument } = useRemoveDocument();
   const { visible, showModal, hideModal } = useSetModalState();
+  const {
+    bulkEditTagsVisible,
+    showBulkEditTagsModal,
+    hideBulkEditTagsModal,
+    onTagsUpdateOk,
+    bulkEditTagsLoading,
+  } = useBulkEditTags();
 
   const chunkNum = useMemo(() => {
     if (!documents.length) {
@@ -139,6 +148,12 @@ export function useBulkOperateDataset({
       onClick: handleCancelClick,
     },
     {
+      id: 'bulk-edit-tags',
+      label: t('knowledgeDetails.bulkEditTags', 'Bulk edit tags'),
+      icon: <LucideTags />,
+      onClick: () => showBulkEditTagsModal(selectedRowKeys),
+    },
+    {
       id: 'batch-metadata',
       label: t('knowledgeDetails.metadata.metadata'),
       icon: <LucideCylinder />,
@@ -156,5 +171,16 @@ export function useBulkOperateDataset({
     },
   ];
 
-  return { chunkNum, list, visible, hideModal, showModal, handleRunClick };
+  return {
+    chunkNum,
+    list,
+    visible,
+    hideModal,
+    showModal,
+    handleRunClick,
+    bulkEditTagsVisible,
+    hideBulkEditTagsModal,
+    onTagsUpdateOk,
+    bulkEditTagsLoading,
+  };
 }

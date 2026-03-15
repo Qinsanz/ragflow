@@ -28,15 +28,18 @@ import {
 } from '@/components/ui/table';
 import { UseRowSelectionType } from '@/hooks/logic-hooks/use-row-selection';
 import { useFetchDocumentList } from '@/hooks/use-document-request';
+import { useKnowledgeBaseId } from '@/hooks/use-knowledge-request';
 import { getExtension } from '@/utils/document-util';
 import { t } from 'i18next';
 import { pick } from 'lodash';
 import { useMemo } from 'react';
 import { ShowManageMetadataModalProps } from '../components/metedata/interface';
 import ProcessLogModal from '../process-log-modal';
+import { EditTagsModal } from './edit-tags-modal/index.tsx';
 import { useShowLog } from './hooks';
 import { useChangeDocumentParser } from './use-change-document-parser';
 import { useDatasetTableColumns } from './use-dataset-table-columns';
+import { useEditDocumentTags } from './use-edit-document-tags/index';
 import { useRenameDocument } from './use-rename-document';
 
 export type DatasetTableProps = Pick<
@@ -62,6 +65,8 @@ export function DatasetTable({
   const [columnVisibility, setColumnVisibility] =
     React.useState<VisibilityState>({});
 
+  const knowledgeId = useKnowledgeBaseId();
+
   const {
     changeParserLoading,
     onChangeParserOk,
@@ -80,6 +85,15 @@ export function DatasetTable({
     initialName,
   } = useRenameDocument();
 
+  const {
+    editTagsVisible,
+    initialTags,
+    hideEditTagsModal,
+    onTagsUpdateOk,
+    showEditTagsModal,
+    editTagsLoading,
+  } = useEditDocumentTags();
+
   // const {
   //   hideSetMetaModal,
   //   setMetaVisible,
@@ -94,6 +108,7 @@ export function DatasetTable({
     showRenameModal,
     showManageMetadataModal,
     showLog,
+    showEditTagsModal,
   });
 
   const currentPagination = useMemo(() => {
@@ -210,11 +225,23 @@ export function DatasetTable({
         ></RenameDialog>
       )}
 
+      {editTagsVisible && (
+        <EditTagsModal
+          visible={editTagsVisible}
+          onOk={onTagsUpdateOk}
+          loading={editTagsLoading}
+          hideModal={hideEditTagsModal}
+          initialValue={initialTags}
+          knowledgeId={knowledgeId}
+        />
+      )}
+
       {/* {setMetaVisible && (
         <SetMetaDialog
           hideModal={hideSetMetaModal}
           loading={setMetaLoading}
           onOk={onSetMetaModalOk}
+          visible={setMetaVisible}
           initialMetaData={metaRecord.meta_fields}
         ></SetMetaDialog>
       )} */}

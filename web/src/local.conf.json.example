@@ -1,0 +1,5 @@
+{
+  "appName": "RAGFlow",
+  "apiBaseUrl": "http://localhost:9380",
+  "apiToken": ""
+}

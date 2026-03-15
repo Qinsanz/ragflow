@@ -1,5 +1,6 @@
 import { inspectorServer } from '@react-dev-inspector/vite-plugin';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 import { createHtmlPlugin } from 'vite-plugin-html';
@@ -26,26 +27,42 @@ const inspectorBabelPlugin = (): import('vite').Plugin => ({
   },
 });
 
+// Check if local.conf.json exists
+const localConfExists = fs.existsSync(
+  path.resolve(__dirname, 'src/local.conf.json'),
+);
+
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const apiBaseUrl = env.VITE_API_BASE_URL || 'http://192.168.0.234:29080';
+  const apiBaseUrl = env.VITE_API_BASE_URL || 'http://localhost:9380';
+
+  // Configure static copy targets
+  const staticCopyTargets: any[] = [
+    {
+      src: 'src/conf.json',
+      dest: './',
+    },
+    {
+      src: 'node_modules/monaco-editor/min/vs/',
+      dest: './',
+    },
+  ];
+
+  // Add local.conf.json if it exists
+  if (localConfExists) {
+    staticCopyTargets.push({
+      src: 'src/local.conf.json',
+      dest: './',
+    });
+  }
 
   return {
     plugins: [
       inspectorBabelPlugin(),
       react(),
       viteStaticCopy({
-        targets: [
-          {
-            src: 'src/conf.json',
-            dest: './',
-          },
-          {
-            src: 'node_modules/monaco-editor/min/vs/',
-            dest: './',
-          },
-        ],
+        targets: staticCopyTargets,
       }),
       createHtmlPlugin({
         inject: {
@@ -97,21 +114,6 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           ws: true,
         },
-        //         '/v1/system/config': {
-        //           target: 'http://192.168.0.234:2908/',
-        //           changeOrigin: true,
-        //           ws: true,
-        //         },
-        //         '/v1/user/login': {
-        //           target: 'http://192.168.0.234:2908/',
-        //           changeOrigin: true,
-        //           ws: true,
-        //         },
-        //         '/v1/user/logout': {
-        //           target: 'http://192.168.0.234:2908/',
-        //           changeOrigin: true,
-        //           ws: true,
-        //         },
         '/v1': {
           target: apiBaseUrl,
           changeOrigin: true,
@@ -121,6 +123,11 @@ export default defineConfig(({ mode }) => {
           target: 'http://localhost:9222',
           changeOrigin: true,
           bypass: () => '/src/conf.json',
+        },
+        '/local.conf.json': {
+          target: 'http://localhost:9222',
+          changeOrigin: true,
+          bypass: () => (localConfExists ? '/src/local.conf.json' : undefined),
         },
       },
     },
@@ -156,10 +163,6 @@ export default defineConfig(({ mode }) => {
         },
         output: {
           manualChunks(id) {
-            // if (id.includes('src/components')) {
-            //   return 'components';
-            // }
-
             if (id.includes('src/locales/') && id.endsWith('.ts')) {
               const match = id.match(/src\/locales\/([^/]+)\.ts$/);
               if (match) {
@@ -206,9 +209,6 @@ export default defineConfig(({ mode }) => {
           pure_funcs: ['console.log'],
         },
         mangle: {
-          // properties: {
-          //   regex: /^_/,
-          // },
           properties: false,
         },
         format: {

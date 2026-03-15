@@ -29,6 +29,7 @@ export interface IDocumentInfo {
   update_date: string;
   update_time: number;
   meta_fields?: Record<string, any>;
+  tags?: string[];
 }
 
 export interface IParserConfig {
@@ -76,4 +77,5 @@ export type IDocumentInfoFilter = {
   run_status: Record<number, number>;
   suffix: Record<string, number>;
   metadata: Record<string, Record<string, number>>;
+  tags: Record<string, number>;
 };

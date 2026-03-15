@@ -125,7 +125,7 @@ request.interceptors.response.use(async (response: Response, options) => {
     message.error(RetcodeMessage[response?.status as ResultCode]);
   }
 
-  // Handle HTTP 401 - disabled for embedded mode with fixed token
+  // Handle HTTP 401
   if (response?.status === 401) {
     if (!isRedirecting) {
       isRedirecting = true;
@@ -141,8 +141,8 @@ request.interceptors.response.use(async (response: Response, options) => {
         description: messageText,
         duration: 3,
       });
-      // authorizationUtil.removeAll();
-      // redirectToLogin();
+      authorizationUtil.removeAll();
+      redirectToLogin();
     }
 
     return response;
@@ -165,7 +165,6 @@ request.interceptors.response.use(async (response: Response, options) => {
   if (data?.code === 100) {
     message.error(data?.message);
   } else if (data?.code === 401) {
-    // Disabled for embedded mode with fixed token
     if (!isRedirecting) {
       isRedirecting = true;
       notification.error({
@@ -173,11 +172,9 @@ request.interceptors.response.use(async (response: Response, options) => {
         description: data?.message,
         duration: 3,
       });
-      // authorizationUtil.removeAll();
-      // redirectToLogin();
+      authorizationUtil.removeAll();
+      redirectToLogin();
     }
-    // authorizationUtil.removeAll();
-    // redirectToLogin();
   } else if (data?.code !== 0) {
     notification.error({
       message: `${i18n.t('message.hint')} : ${data?.code}`,

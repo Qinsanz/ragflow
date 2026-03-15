@@ -14,6 +14,7 @@
 #  limitations under the License
 #
 import json
+import logging
 import os.path
 import pathlib
 import re
@@ -74,6 +75,14 @@ async def upload():
     if "file" not in files:
         return get_json_result(data=False, message="No file part!", code=RetCode.ARGUMENT_ERROR)
 
+    # Get tags from form data
+    tags_str = form.get("tags", "[]")
+    try:
+        tags = json.loads(tags_str)
+    except Exception as e:
+        logging.error(f"Failed to parse tags: {e}")
+        tags = []
+
     file_objs = files.getlist("file")
     def _close_file_objs(objs):
         for obj in objs:
@@ -98,7 +107,7 @@ async def upload():
     if not check_kb_team_permission(kb, current_user.id):
         return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
 
-    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id)
+    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id, tags=tags)
     if err:
         files = [f[0] for f in files] if files else []
         return get_json_result(data=files, message="\n".join(err), code=RetCode.SERVER_ERROR)
@@ -277,6 +286,9 @@ async def list_docs():
             return get_data_error_result(message=f"Invalid filter conditions: {', '.join(invalid_types)} type{'s' if len(invalid_types) > 1 else ''}")
 
     suffix = req.get("suffix", [])
+    tags = req.get("tags", [])
+    has_empty_tags = req.get("has_empty_tags", False)
+    has_non_empty_tags = req.get("has_non_empty_tags", False)
     metadata_condition = req.get("metadata_condition", {}) or {}
     metadata = req.get("metadata", {}) or {}
     if isinstance(metadata, dict) and metadata.get("empty_metadata"):
@@ -344,6 +356,9 @@ async def list_docs():
             suffix,
             doc_ids_filter,
             return_empty_metadata=return_empty_metadata,
+            tags_filter=tags,
+            has_empty_tags=has_empty_tags,
+            has_non_empty_tags=has_non_empty_tags,
         )
 
         if create_time_from or create_time_to:
@@ -935,6 +950,98 @@ async def set_meta():
             return get_data_error_result(message="Database error (meta updates)!")
 
         return get_json_result(data=True)
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/update_tags", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("doc_id", "tags")
+async def update_tags():
+    req = await get_request_json()
+    doc_id = req["doc_id"]
+    tags = req["tags"]
+    if not DocumentService.accessible(doc_id, current_user.id):
+        return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return get_json_result(data=False, message="Tags must be an array of strings.", code=RetCode.ARGUMENT_ERROR)
+    try:
+        e, doc = DocumentService.get_by_id(doc_id)
+        if not e:
+            return get_data_error_result(message="Document not found!")
+
+        DocumentService.update_by_id(doc_id, {"tags": tags})
+        return get_json_result(data=True)
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_update_tags", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("doc_ids", "tags")
+async def bulk_update_tags():
+    """
+    Bulk update tags for multiple documents.
+    Request JSON:
+        {
+            "doc_ids": ["doc_id_1", "doc_id_2", ...],
+            "tags": ["tag1", "tag2", ...],  // tags to set (replace existing)
+            "add_tags": ["tag3"],  // optional: tags to add
+            "remove_tags": ["tag4"]  // optional: tags to remove
+        }
+    """
+    req = await get_request_json()
+    doc_ids = req["doc_ids"]
+    tags = req.get("tags")
+    add_tags = req.get("add_tags", [])
+    remove_tags = req.get("remove_tags", [])
+
+    # Check if tags is provided (set mode) or add/remove mode
+    set_mode = tags is not None
+
+    if not isinstance(doc_ids, list) or len(doc_ids) == 0:
+        return get_json_result(data=False, message="doc_ids must be a non-empty array.", code=RetCode.ARGUMENT_ERROR)
+
+    if set_mode and (not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags)):
+        return get_json_result(data=False, message="Tags must be an array of strings.", code=RetCode.ARGUMENT_ERROR)
+
+    if add_tags and (not isinstance(add_tags, list) or not all(isinstance(tag, str) for tag in add_tags)):
+        return get_json_result(data=False, message="add_tags must be an array of strings.", code=RetCode.ARGUMENT_ERROR)
+
+    if remove_tags and (not isinstance(remove_tags, list) or not all(isinstance(tag, str) for tag in remove_tags)):
+        return get_json_result(data=False, message="remove_tags must be an array of strings.", code=RetCode.ARGUMENT_ERROR)
+
+    # Check authorization for all documents
+    for doc_id in doc_ids:
+        if not DocumentService.accessible(doc_id, current_user.id):
+            return get_json_result(data=False, message=f"No authorization for document {doc_id}.", code=RetCode.AUTHENTICATION_ERROR)
+
+    try:
+        updated_count = 0
+        for doc_id in doc_ids:
+            e, doc = DocumentService.get_by_id(doc_id)
+            if not e:
+                continue  # Skip non-existent documents
+
+            current_tags = doc.tags or []
+
+            if set_mode:
+                # Replace all tags
+                new_tags = list(tags)
+            else:
+                # Add/remove mode
+                new_tags = list(current_tags)
+                if add_tags:
+                    for tag in add_tags:
+                        if tag not in new_tags:
+                            new_tags.append(tag)
+                if remove_tags:
+                    new_tags = [t for t in new_tags if t not in remove_tags]
+
+            DocumentService.update_by_id(doc_id, {"tags": new_tags})
+            updated_count += 1
+
+        return get_json_result(data={"updated_count": updated_count})
     except Exception as e:
         return server_error_response(e)
 

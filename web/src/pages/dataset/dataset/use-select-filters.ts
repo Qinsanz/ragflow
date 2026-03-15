@@ -7,6 +7,8 @@ import { useGetDocumentFilter } from '@/hooks/use-document-request';
 import { useMemo } from 'react';
 
 export const EMPTY_METADATA_FIELD = 'empty_metadata';
+export const EMPTY_TAGS_FIELD = 'empty_tags';
+export const NON_EMPTY_TAGS_FIELD = 'non_empty_tags';
 
 export function useSelectDatasetFilters() {
   const { t } = useTranslate('knowledgeDetails');
@@ -30,60 +32,53 @@ export function useSelectDatasetFilters() {
         count: filter.run_status[x as unknown as number],
       }));
     }
-    if (filter.metadata) {
-      const emptyMetadata = filter.metadata?.empty_metadata;
-      if (emptyMetadata) {
-        list.push({
-          id: EMPTY_METADATA_FIELD,
-          label: t('emptyMetadata'),
-          count: emptyMetadata.true,
-        });
-      }
-    }
     return list;
-  }, [filter.run_status, filter.metadata, t]);
-  const metaDataList = useMemo(() => {
-    if (filter.metadata) {
-      const list = Object.keys(filter.metadata)
-        ?.filter((m) => m !== EMPTY_METADATA_FIELD)
-        ?.map((x) => {
-          return {
-            id: x.toString(),
-            field: x.toString(),
-            label: x.toString(),
-            list: Object.keys(filter.metadata[x]).map((y) => ({
-              id: y.toString(),
-              field: y.toString(),
-              label: y.toString(),
-              value: [y],
-              count: filter.metadata[x][y],
-            })),
-            count: Object.keys(filter.metadata[x]).reduce(
-              (acc, cur) => acc + filter.metadata[x][cur],
-              0,
-            ),
-          };
-        });
-      return list;
+  }, [filter.run_status, t]);
+  const tags = useMemo(() => {
+    if (filter.tags) {
+      return Object.keys(filter.tags).map((x) => ({
+        id: x,
+        label: x,
+        count: filter.tags[x],
+      }));
     }
-  }, [filter.metadata]);
+    return [];
+  }, [filter.tags]);
 
   const filters: FilterCollection[] = useMemo(() => {
     return [
-      { field: 'type', label: 'File Type', list: fileTypes },
-      { field: 'run', label: 'Status', list: fileStatus },
+      { field: 'type', label: t('fileType', 'File Type'), list: fileTypes },
+      { field: 'run', label: t('status', 'Status'), list: fileStatus },
       {
-        field: 'metadata',
-        label: 'Metadata field',
+        field: 'tags',
+        label: t('tags', 'Tags'),
+        list: [
+          {
+            id: EMPTY_TAGS_FIELD,
+            label: t('emptyTags', 'No tags'),
+            count: filter.empty_tags?.count ?? 0,
+          },
+          {
+            id: NON_EMPTY_TAGS_FIELD,
+            label: t('nonEmptyTags', 'Has tags'),
+            count: filter.non_empty_tags?.count ?? 0,
+          },
+          ...tags,
+        ],
         canSearch: true,
-        list: metaDataList,
       },
     ] as FilterCollection[];
-  }, [fileStatus, fileTypes, metaDataList]);
+  }, [
+    fileStatus,
+    fileTypes,
+    tags,
+    t,
+    filter.empty_tags,
+    filter.non_empty_tags,
+  ]);
 
   const filterGroup = {
-    [t('systemAttribute')]: ['type', 'run'],
-    // [t('metadataField')]: ['metadata'],
+    [t('systemAttribute')]: ['type', 'run', 'tags'],
   };
   return { filters, onOpenChange, filterGroup };
 }

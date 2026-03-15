@@ -429,7 +429,7 @@ class FileService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def upload_document(self, kb, file_objs, user_id, src="local", parent_path: str | None = None):
+    def upload_document(self, kb, file_objs, user_id, src="local", parent_path: str | None = None, tags: list | None = None):
         root_folder = self.get_root_folder(user_id)
         pf_id = root_folder["id"]
         self.init_knowledgebase_docs(pf_id, user_id)
@@ -496,11 +496,18 @@ class FileService(CommonService):
                     "size": len(blob),
                     "thumbnail": thumbnail_location,
                     "content_hash": xxhash.xxh128(blob).hexdigest(),
+                    "tags": tags or [],  # Save tags directly to Document model tags field
                 }
                 DocumentService.insert(doc)
 
                 FileService.add_file_from_kb(doc, kb_folder["id"], kb.tenant_id)
-                files.append((doc, blob))
+
+                # Get the complete document from database to ensure tags field is included
+                e, saved_doc = DocumentService.get_by_id(doc["id"])
+                if e:
+                    files.append((saved_doc.to_dict(), blob))
+                else:
+                    files.append((doc, blob))
             except Exception as e:
                 err.append(file.filename + ": " + str(e))
 

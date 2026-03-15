@@ -118,6 +118,8 @@ export default {
   upload_and_parse: `${api_host}/document/upload_info`,
   parse: `${api_host}/document/parse`,
   setMeta: `${api_host}/document/set_meta`,
+  updateDocumentTags: `${api_host}/document/update_tags`,
+  bulkUpdateDocumentTags: `${api_host}/document/bulk_update_tags`,
   get_dataset_filter: `${api_host}/document/filter`,
 
   // chat

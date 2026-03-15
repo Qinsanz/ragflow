@@ -11,8 +11,9 @@ import { IDocumentInfo } from '@/interfaces/database/document';
 import { formatFileSize } from '@/utils/common-util';
 import { formatDate } from '@/utils/date';
 import { downloadDocument } from '@/utils/file-util';
-import { Download, Eye, PenLine, Trash2 } from 'lucide-react';
+import { Download, Eye, PenLine, Tag, Trash2 } from 'lucide-react';
 import { useCallback } from 'react';
+import { UseEditDocumentTagsShowType } from './use-edit-document-tags';
 import { UseRenameDocumentShowType } from './use-rename-document';
 import { isParserRunning } from './utils';
 
@@ -27,7 +28,9 @@ const FunctionMap = {
 export function DatasetActionCell({
   record,
   showRenameModal,
-}: { record: IDocumentInfo } & UseRenameDocumentShowType) {
+  showEditTagsModal,
+}: { record: IDocumentInfo } & UseRenameDocumentShowType &
+  UseEditDocumentTagsShowType) {
   const { id, run, type } = record;
   const isRunning = isParserRunning(run);
   const isVirtualDocument = type === DocumentType.Virtual;
@@ -49,6 +52,10 @@ export function DatasetActionCell({
     showRenameModal(record);
   }, [record, showRenameModal]);
 
+  const handleEditTags = useCallback(() => {
+    showEditTagsModal(record);
+  }, [record, showEditTagsModal]);
+
   return (
     <div
       className="
@@ -62,6 +69,14 @@ export function DatasetActionCell({
         onClick={handleRename}
       >
         <PenLine className="size-[1em]" />
+      </Button>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        disabled={isRunning}
+        onClick={handleEditTags}
+      >
+        <Tag className="size-[1em]" />
       </Button>
       <HoverCard>
         <HoverCardTrigger>

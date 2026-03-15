@@ -34,6 +34,9 @@ import {
   useSetPaginationParams,
 } from './route-hook';
 
+export const EMPTY_TAGS_FIELD = 'empty_tags';
+export const NON_EMPTY_TAGS_FIELD = 'non_empty_tags';
+
 export const enum DocumentApiAction {
   UploadDocument = 'uploadDocument',
   FetchDocumentList = 'fetchDocumentList',
@@ -58,11 +61,18 @@ export const useUploadNextDocument = () => {
     data,
     isPending: loading,
     mutateAsync,
-  } = useMutation<ResponseType<IDocumentInfo[]>, Error, File[]>({
+  } = useMutation<
+    ResponseType<IDocumentInfo[]>,
+    Error,
+    { fileList: File[]; tags?: string[] }
+  >({
     mutationKey: [DocumentApiAction.UploadDocument],
-    mutationFn: async (fileList) => {
+    mutationFn: async ({ fileList, tags }) => {
       const formData = new FormData();
       formData.append('kb_id', id!);
+      if (tags && tags.length > 0) {
+        formData.append('tags', JSON.stringify(tags));
+      }
       fileList.forEach((file: any) => {
         formData.append('file', file);
       });
@@ -120,6 +130,11 @@ export const useFetchDocumentList = () => {
     queryFn: async () => {
       let run = [] as any;
       let returnEmptyMetadata = false;
+      let tags = filterValue.tags ? [...(filterValue.tags as string[])] : [];
+      let hasEmptyTagsFilter = false;
+      let hasNonEmptyTagsFilter = false;
+
+      // Process run status filter
       if (filterValue.run && Array.isArray(filterValue.run)) {
         run = [...(filterValue.run as string[])];
         const returnEmptyMetadataIndex = run.findIndex(
@@ -132,6 +147,26 @@ export const useFetchDocumentList = () => {
       } else {
         run = filterValue.run;
       }
+
+      // Process tags filter - check for empty/non-empty tags
+      if (tags && Array.isArray(tags)) {
+        const emptyTagsIndex = tags.findIndex(
+          (t: string) => t === EMPTY_TAGS_FIELD,
+        );
+        const nonEmptyTagsIndex = tags.findIndex(
+          (t: string) => t === NON_EMPTY_TAGS_FIELD,
+        );
+
+        if (emptyTagsIndex > -1) {
+          hasEmptyTagsFilter = true;
+          tags.splice(emptyTagsIndex, 1);
+        }
+        if (nonEmptyTagsIndex > -1) {
+          hasNonEmptyTagsFilter = true;
+          tags.splice(nonEmptyTagsIndex, 1);
+        }
+      }
+
       const ret = await listDocument(
         {
           kb_id: knowledgeId || id,
@@ -144,6 +179,9 @@ export const useFetchDocumentList = () => {
           run_status: run as string[],
           return_empty_metadata: returnEmptyMetadata,
           metadata: filterValue.metadata as Record<string, string[]>,
+          tags: tags,
+          has_empty_tags: hasEmptyTagsFilter,
+          has_non_empty_tags: hasNonEmptyTagsFilter,
         },
       );
       if (ret.data.code === 0) {
@@ -220,6 +258,7 @@ export const useGetDocumentFilter = (): {
       run_status: {},
       suffix: {},
       metadata: {},
+      tags: {},
     },
     onOpenChange: handleOnpenChange,
   };

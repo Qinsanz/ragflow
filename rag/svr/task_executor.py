@@ -297,6 +297,16 @@ async def build_chunks(task, progress_callback):
     }
     if task["pagerank"]:
         doc[PAGERANK_FLD] = int(task["pagerank"])
+
+    # Read tags from DocMetadata and set to chunk
+    try:
+        from api.db.services.doc_metadata_service import DocMetadataService
+        meta = DocMetadataService.get_document_metadata(task["doc_id"])
+        if meta and meta.get("tags"):
+            doc["tag_kwd"] = meta["tags"]
+    except Exception:
+        logging.exception("Failed to read tags from DocMetadata")
+
     st = timer()
 
     @timeout(60)

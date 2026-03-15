@@ -224,6 +224,14 @@ const methods = {
     url: documentUpdateMetaData,
     method: 'post',
   },
+  document_update_tags: {
+    url: api.updateDocumentTags,
+    method: 'post',
+  },
+  bulkUpdateDocumentTags: {
+    url: api.bulkUpdateDocumentTags,
+    method: 'post',
+  },
   // getMetaData: {
   //   url: getMetaData,
   //   method: 'get',
@@ -299,5 +307,13 @@ export function deletePipelineTask({
 }) {
   return request.delete(api.unbindPipelineTask({ kb_id, type }));
 }
+
+export const document_update_tags = ({
+  doc_id,
+  tags,
+}: {
+  doc_id: string;
+  tags: string[];
+}) => request.post(api.updateDocumentTags, { doc_id, tags });
 
 export default kbService;

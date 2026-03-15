@@ -7,6 +7,7 @@ export interface ITestRetrievalRequestBody {
   use_kg?: boolean;
   highlight?: boolean;
   kb_id?: string[];
+  tags?: string[];
   meta_data_filter?: {
     logic?: string;
     method?: string;
@@ -35,4 +36,7 @@ export interface IFetchDocumentListRequestBody {
   run_status?: string[];
   return_empty_metadata?: boolean;
   metadata?: Record<string, string[]>;
+  tags?: string[];
+  has_empty_tags?: boolean;
+  has_non_empty_tags?: boolean;
 }

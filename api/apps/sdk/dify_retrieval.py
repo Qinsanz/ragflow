@@ -89,6 +89,11 @@ async def retrieval(tenant_id):
                       value:
                         type: string
                         description: Field value
+            tag_kwd:
+              type: array
+              description: Tag filter condition - list of tags to include
+              items:
+                type: string
     responses:
       200:
         description: Retrieval succeeded
@@ -123,6 +128,7 @@ async def retrieval(tenant_id):
     similarity_threshold = float(retrieval_setting.get("score_threshold", 0.0))
     top = int(retrieval_setting.get("top_k", 1024))
     metadata_condition = req.get("metadata_condition", {}) or {}
+    tag_kwd = req.get("tag_kwd", [])
     metas = DocMetadataService.get_flatted_meta_by_kbs([kb_id])
 
     doc_ids = []
@@ -151,7 +157,8 @@ async def retrieval(tenant_id):
             vector_similarity_weight=0.3,
             top=top,
             doc_ids=doc_ids,
-            rank_feature=label_question(question, [kb])
+            rank_feature=label_question(question, [kb]),
+            tag_kwd=tag_kwd,
         )
         ranks["chunks"] = settings.retriever.retrieval_by_children(ranks["chunks"], [tenant_id])
 

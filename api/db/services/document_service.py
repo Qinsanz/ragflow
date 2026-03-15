@@ -73,6 +73,7 @@ class DocumentService(CommonService):
             cls.model.create_date,
             cls.model.update_time,
             cls.model.update_date,
+            cls.model.tags,
         ]
 
     @classmethod
@@ -127,7 +128,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False):
+    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False):
         fields = cls.get_cls_model_fields()
         if keywords:
             docs = (
@@ -164,16 +165,42 @@ class DocumentService(CommonService):
             if doc_ids_with_metadata:
                 docs = docs.where(cls.model.id.not_in(doc_ids_with_metadata))
 
-        count = docs.count()
         if desc:
             docs = docs.order_by(cls.model.getter_by(orderby).desc())
         else:
             docs = docs.order_by(cls.model.getter_by(orderby).asc())
 
-        if page_number and items_per_page:
-            docs = docs.paginate(page_number, items_per_page)
-
+        # Get all docs first, then filter by tags in Python
         docs_list = list(docs.dicts())
+
+        # Filter by tags if needed
+        if tags_filter and len(tags_filter) > 0:
+            filtered_docs = []
+            for doc in docs_list:
+                doc_tags = doc.get('tags', []) or []
+                if any(tag in doc_tags for tag in tags_filter):
+                    filtered_docs.append(doc)
+            docs_list = filtered_docs
+
+        # Filter by empty/non-empty tags if needed
+        if has_empty_tags or has_non_empty_tags:
+            filtered_docs = []
+            for doc in docs_list:
+                doc_tags = doc.get('tags', []) or []
+                if has_empty_tags and len(doc_tags) == 0:
+                    filtered_docs.append(doc)
+                elif has_non_empty_tags and len(doc_tags) > 0:
+                    filtered_docs.append(doc)
+            docs_list = filtered_docs
+
+        count = len(docs_list)
+
+        # Apply pagination
+        if page_number and items_per_page:
+            start = (page_number - 1) * items_per_page
+            end = start + items_per_page
+            docs_list = docs_list[start:end]
+
         if return_empty_metadata:
             for doc in docs_list:
                 doc["meta_fields"] = {}
@@ -229,12 +256,13 @@ class DocumentService(CommonService):
         if suffix:
             query = query.where(cls.model.suffix.in_(suffix))
 
-        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id)
+        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags)
         total = rows.count()
 
         suffix_counter = {}
         run_status_counter = {}
         metadata_counter = {}
+        tags_counter = {}
         empty_metadata_count = 0
 
         doc_ids = [row.id for row in rows]
@@ -248,6 +276,14 @@ class DocumentService(CommonService):
         for row in rows:
             suffix_counter[row.suffix] = suffix_counter.get(row.suffix, 0) + 1
             run_status_counter[str(row.run)] = run_status_counter.get(str(row.run), 0) + 1
+
+            # Count tags
+            tags = row.tags or []
+            for tag in tags:
+                if not tag or not tag.strip():
+                    continue
+                tags_counter[tag] = tags_counter.get(tag, 0) + 1
+
             meta_fields = metadata.get(row.id, {})
             if not meta_fields:
                 empty_metadata_count += 1
@@ -269,10 +305,24 @@ class DocumentService(CommonService):
                 empty_metadata_count += 1
 
         metadata_counter["empty_metadata"] = {"true": empty_metadata_count}
+
+        # Count empty tags and non-empty tags
+        empty_tags_count = 0
+        non_empty_tags_count = 0
+        for row in rows:
+            tags = row.tags or []
+            if not tags or len(tags) == 0:
+                empty_tags_count += 1
+            else:
+                non_empty_tags_count += 1
+
         return {
             "suffix": suffix_counter,
             "run_status": run_status_counter,
             "metadata": metadata_counter,
+            "tags": tags_counter,
+            "empty_tags": {"count": empty_tags_count},
+            "non_empty_tags": {"count": non_empty_tags_count},
         }, total
 
     @classmethod
@@ -1050,9 +1100,22 @@ def doc_upload_and_parse(conversation_id, file_objs, user_id):
     for (docinfo, _), th in zip(files, threads):
         docs = []
         doc = {"doc_id": docinfo["id"], "kb_id": [kb.id]}
+        # Get document tags
+        doc_tags = []
+        try:
+            from api.db.services.doc_metadata_service import DocMetadataService
+            doc_metadata = DocMetadataService.get_document_metadata(docinfo["id"])
+            if "tags" in doc_metadata:
+                doc_tags = doc_metadata["tags"]
+        except Exception:
+            logging.exception("Failed to get document tags")
+            doc_tags = []
         for ck in th.result():
             d = deepcopy(doc)
             d.update(ck)
+            # Set tags on chunk
+            if doc_tags:
+                d["tag_kwd"] = doc_tags
             d["id"] = xxhash.xxh64((ck["content_with_weight"] + str(d["doc_id"])).encode("utf-8")).hexdigest()
             d["create_time"] = str(datetime.now()).replace("T", " ")[:19]
             d["create_timestamp_flt"] = datetime.now().timestamp()

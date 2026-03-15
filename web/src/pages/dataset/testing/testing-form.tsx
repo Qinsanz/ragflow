@@ -10,6 +10,7 @@ import {
   MetadataFilter,
   MetadataFilterSchema,
 } from '@/components/metadata-filter';
+import { RAGFlowFormItem } from '@/components/ragflow-form';
 import {
   RerankFormFields,
   initialTopKValue,
@@ -22,6 +23,7 @@ import {
   similarityThresholdSchema,
   vectorSimilarityWeightSchema,
 } from '@/components/similarity-slider';
+import { TagSelector } from '@/components/tag-selector';
 import { ButtonLoading } from '@/components/ui/button';
 import {
   Form,
@@ -32,7 +34,10 @@ import {
 } from '@/components/ui/form';
 import { Textarea } from '@/components/ui/textarea';
 import { UseKnowledgeGraphFormField } from '@/components/use-knowledge-graph-item';
-import { useTestRetrieval } from '@/hooks/use-knowledge-request';
+import {
+  useFetchTagList,
+  useTestRetrieval,
+} from '@/hooks/use-knowledge-request';
 import { trim } from 'lodash';
 import { Send } from 'lucide-react';
 import { useEffect } from 'react';
@@ -52,6 +57,7 @@ export default function TestingForm({
   const { t } = useTranslation();
   const { id } = useParams();
   const knowledgeBaseId = id;
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList();
 
   const formSchema = z.object({
     question: z.string().min(1, {
@@ -62,6 +68,7 @@ export default function TestingForm({
     ...topKSchema,
     use_kg: z.boolean().optional(),
     kb_ids: z.array(z.string()).optional(),
+    tags: z.array(z.string()).optional(),
     ...MetadataFilterSchema,
   });
 
@@ -73,6 +80,7 @@ export default function TestingForm({
       ...initialTopKValue,
       use_kg: false,
       kb_ids: [knowledgeBaseId],
+      tags: [],
     },
   });
 
@@ -104,6 +112,17 @@ export default function TestingForm({
             <CrossLanguageFormField
               name={'cross_languages'}
             ></CrossLanguageFormField>
+            <RAGFlowFormItem name="tags" label={t('fileManager.tags')}>
+              {(field) => (
+                <TagSelector
+                  value={field.value}
+                  onChange={field.onChange}
+                  availableTags={availableTags}
+                  isLoading={tagsLoading}
+                  placeholder={t('fileManager.selectTags', 'Select tags...')}
+                />
+              )}
+            </RAGFlowFormItem>
             <MetadataFilter prefix=""></MetadataFilter>
           </FormContainer>
         </div>

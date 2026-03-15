@@ -430,15 +430,17 @@ export const useFetchTagListByKnowledgeIds = () => {
   return { list: data, loading, setKnowledgeIds };
 };
 
-export const useFetchTagList = () => {
-  const knowledgeBaseId = useKnowledgeBaseId();
+export const useFetchTagList = (knowledgeId?: string) => {
+  const defaultKnowledgeBaseId = useKnowledgeBaseId();
+  const effectiveKnowledgeId = knowledgeId || defaultKnowledgeBaseId;
 
   const { data, isFetching: loading } = useQuery<Array<[string, number]>>({
-    queryKey: ['fetchTagList'],
+    queryKey: ['fetchTagList', effectiveKnowledgeId],
     initialData: [],
     gcTime: 0, // https://tanstack.com/query/latest/docs/framework/react/guides/caching?from=reactQueryV3
+    enabled: !!effectiveKnowledgeId,
     queryFn: async () => {
-      const { data } = await listTag(knowledgeBaseId);
+      const { data } = await listTag(effectiveKnowledgeId);
       const list = data?.data || [];
       return list;
     },

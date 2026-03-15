@@ -1,3 +1,4 @@
+import { TagSelector } from '@/components/tag-selector';
 import { ButtonLoading } from '@/components/ui/button';
 import {
   Dialog,
@@ -6,6 +7,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { useFetchTagList } from '@/hooks/use-knowledge-request';
 import { IModalProps } from '@/interfaces/common';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { TFunction } from 'i18next';
@@ -20,6 +22,7 @@ import { Switch } from '../ui/switch';
 function buildUploadFormSchema(t: TFunction) {
   const FormSchema = z.object({
     parseOnCreation: z.boolean().optional(),
+    tags: z.array(z.string()).optional(),
     // Update schema to allow files with path property to handle folder uploads
     fileList: z
       .array(
@@ -46,15 +49,18 @@ type UploadFormProps = {
   submit: (values?: UploadFormSchemaType) => void;
   showParseOnCreation?: boolean;
 };
+
 function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
   const { t } = useTranslation();
   const FormSchema = buildUploadFormSchema(t);
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList();
 
   type UploadFormSchemaType = z.infer<typeof FormSchema>;
   const form = useForm<UploadFormSchemaType>({
     resolver: zodResolver(FormSchema),
     defaultValues: {
       parseOnCreation: false,
+      tags: [],
       fileList: [],
     },
   });
@@ -80,6 +86,17 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
             )}
           </RAGFlowFormItem>
         )}
+        <RAGFlowFormItem name="tags" label={t('fileManager.tags')}>
+          {(field) => (
+            <TagSelector
+              value={field.value}
+              onChange={field.onChange}
+              availableTags={availableTags}
+              isLoading={tagsLoading}
+              placeholder={t('fileManager.selectTags', 'Select tags...')}
+            />
+          )}
+        </RAGFlowFormItem>
         <RAGFlowFormItem name="fileList" label={''}>
           {(field) => (
             <FileUploader

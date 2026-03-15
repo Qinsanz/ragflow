@@ -24,6 +24,7 @@ import { MetadataType } from '../components/metedata/constant';
 import { useManageMetadata } from '../components/metedata/hooks/use-manage-modal';
 import { ManageMetadataModal } from '../components/metedata/manage-modal';
 import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
+import { BulkEditTagsModal } from './bulk-edit-tags-modal';
 import { DatasetTable } from './dataset-table';
 import Generate from './generate-button/generate';
 import { ReparseDialog } from './reparse-dialog';
@@ -92,6 +93,10 @@ export default function Dataset() {
     visible: reparseDialogVisible,
     hideModal: hideReparseDialogModal,
     handleRunClick: handleOperationIconClick,
+    bulkEditTagsVisible,
+    hideBulkEditTagsModal,
+    onTagsUpdateOk,
+    bulkEditTagsLoading,
   } = useBulkOperateDataset({
     documents,
     rowSelection,
@@ -293,6 +298,15 @@ export default function Dataset() {
             visible={reparseDialogVisible}
             hideModal={hideReparseDialogModal}
           ></ReparseDialog>
+        )}
+        {bulkEditTagsVisible && (
+          <BulkEditTagsModal
+            visible={bulkEditTagsVisible}
+            onOk={onTagsUpdateOk}
+            loading={bulkEditTagsLoading}
+            hideModal={hideBulkEditTagsModal}
+            knowledgeId={knowledgeBase?.id || ''}
+          />
         )}
       </CardContent>
     </Card>

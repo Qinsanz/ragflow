@@ -1,5 +1,6 @@
 // 应用配置管理
 // 配置从 /conf.json 加载，方便部署时修改
+// 本地开发可创建 /local.conf.json 覆盖配置，该文件不会被提交到 git
 
 export interface AppConfig {
   appName: string;
@@ -22,7 +23,8 @@ let configLoaded = false;
 let configLoadPromise: Promise<AppConfig> | null = null;
 
 /**
- * 从 /conf.json 加载配置
+ * 从 /conf.json 和 /local.conf.json 加载配置
+ * local.conf.json 会覆盖 conf.json 中的配置
  */
 export async function loadAppConfig(): Promise<AppConfig> {
   if (configLoaded) {
@@ -34,18 +36,38 @@ export async function loadAppConfig(): Promise<AppConfig> {
   }
 
   configLoadPromise = (async () => {
+    let loadedConfig: Partial<AppConfig> = {};
+
+    // 1. 先加载主配置 conf.json
     try {
       const response = await fetch('/conf.json');
       if (response.ok) {
-        const loadedConfig = await response.json();
-        runtimeConfig = { ...defaultConfig, ...loadedConfig };
-        console.log('App config loaded:', runtimeConfig);
+        loadedConfig = await response.json();
+        console.log('Main config loaded:', loadedConfig);
       } else {
         console.warn('Failed to load conf.json, using defaults');
       }
     } catch (e) {
       console.warn('Error loading conf.json, using defaults:', e);
     }
+
+    // 2. 再加载本地配置 local.conf.json（如果存在）
+    try {
+      const localResponse = await fetch('/local.conf.json');
+      if (localResponse.ok) {
+        const localConfig = await localResponse.json();
+        loadedConfig = { ...loadedConfig, ...localConfig };
+        console.log('Local config loaded and applied:', localConfig);
+      } else {
+        console.debug('No local.conf.json found, skipping');
+      }
+    } catch (e) {
+      console.debug('Error loading local.conf.json, skipping:', e);
+    }
+
+    // 合并配置
+    runtimeConfig = { ...defaultConfig, ...loadedConfig };
+    console.log('Final app config:', runtimeConfig);
     configLoaded = true;
     return runtimeConfig;
   })();

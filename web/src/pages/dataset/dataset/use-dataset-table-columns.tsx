@@ -20,10 +20,12 @@ import { ShowManageMetadataModalProps } from '../components/metedata/interface';
 import { DatasetActionCell } from './dataset-action-cell';
 import { ParseDropdownButton, ParsingStatusCell } from './parsing-status-cell';
 import { UseChangeDocumentParserShowType } from './use-change-document-parser';
+import { UseEditDocumentTagsShowType } from './use-edit-document-tags';
 import { UseRenameDocumentShowType } from './use-rename-document';
 
 type UseDatasetTableColumnsType = UseChangeDocumentParserShowType &
-  UseRenameDocumentShowType & {
+  UseRenameDocumentShowType &
+  UseEditDocumentTagsShowType & {
     showLog: (record: IDocumentInfo) => void;
     showManageMetadataModal: (config: ShowManageMetadataModalProps) => void;
   };
@@ -33,6 +35,7 @@ export function useDatasetTableColumns({
   showRenameModal,
   showManageMetadataModal,
   showLog,
+  showEditTagsModal,
 }: UseDatasetTableColumnsType) {
   const { t } = useTranslation('translation', {
     keyPrefix: 'knowledgeDetails',
@@ -193,9 +196,6 @@ export function useDatasetTableColumns({
             size="auto"
             onClick={() => {
               showManageMetadataModal({
-                // metadata: util.JSONToMetaDataTableData(
-                //   row.original.meta_fields || {},
-                // ),
                 isEditField: false,
                 isCanAdd: true,
                 isAddValue: true,
@@ -206,10 +206,6 @@ export function useDatasetTableColumns({
                     <div className="text-base font-normal">
                       {t('metadata.editMetadata')}
                     </div>
-                    {/* <div className="text-sm text-text-secondary w-full truncate">
-                      {t('metadata.editMetadataForDataset')}
-                      {row.original.name}
-                    </div> */}
                   </div>
                 ),
                 secondTitle: (
@@ -225,6 +221,41 @@ export function useDatasetTableColumns({
           >
             {length + ' fields'}
           </Button>
+        );
+      },
+    },
+    {
+      accessorKey: 'tags',
+      header: t('tags', 'Tags'),
+      meta: { cellClassName: 'max-w-[15vw]' },
+      cell: ({ row }) => {
+        const tags = row.getValue('tags') as string[];
+        if (!tags || tags.length === 0) {
+          return <div className="text-text-secondary text-xs">-</div>;
+        }
+        return (
+          <div className="flex flex-wrap gap-1">
+            {tags.slice(0, 3).map((tag) => (
+              <Tooltip key={tag}>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs bg-bg-card text-text-secondary">
+                    {tag.length > 10 ? tag.slice(0, 10) + '...' : tag}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{tag}</TooltipContent>
+              </Tooltip>
+            ))}
+            {tags.length > 3 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs bg-bg-card text-text-secondary">
+                    +{tags.length - 3}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{tags.slice(3).join(', ')}</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
         );
       },
     },
@@ -265,6 +296,7 @@ export function useDatasetTableColumns({
           <DatasetActionCell
             record={record}
             showRenameModal={showRenameModal}
+            showEditTagsModal={showEditTagsModal}
           />
         );
       },

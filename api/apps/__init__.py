@@ -19,7 +19,7 @@ import sys
 import time
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from quart import Blueprint, Quart, request, g, current_app, session, jsonify
+from quart import Blueprint, Quart, request, g, current_app, session, jsonify, send_from_directory
 from itsdangerous.url_safe import URLSafeTimedSerializer as Serializer
 from quart_cors import cors
 from common.constants import StatusEnum, RetCode
@@ -286,6 +286,26 @@ pages_dir = [
 client_urls_prefix = [
     register_page(path) for directory in pages_dir for path in search_pages_path(directory)
 ]
+
+
+# Serve frontend static files
+@app.route('/')
+async def index():
+    """Serve the main index.html page"""
+    web_dist_path = str(Path(__file__).parent.parent.parent / "web" / "dist")
+    return await send_from_directory(web_dist_path, "index.html")
+
+
+@app.route('/<path:path>')
+async def serve_static(path):
+    """Serve static files or fallback to index.html for SPA routing"""
+    web_dist_path = str(Path(__file__).parent.parent.parent / "web" / "dist")
+    # Check if the file exists
+    requested_file = Path(web_dist_path) / path
+    if requested_file.exists() and requested_file.is_file():
+        return await send_from_directory(web_dist_path, path)
+    # If not found, serve index.html for SPA routing
+    return await send_from_directory(web_dist_path, "index.html")
 
 
 @app.errorhandler(404)

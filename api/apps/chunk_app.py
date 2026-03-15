@@ -401,6 +401,13 @@ async def retrieval_test():
     use_kg = req.get("use_kg", False)
     top = int(req.get("top_k", 1024))
     langs = req.get("cross_languages", [])
+    tags = req.get("tags", [])
+    if tags and isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except Exception as e:
+            logging.error(f"Failed to parse tags: {e}")
+            tags = []
     user_id = current_user.id
 
     async def _retrieval():
@@ -482,7 +489,8 @@ async def retrieval_test():
                         doc_ids=local_doc_ids,
                         top=top,
                         rerank_mdl=rerank_mdl,
-                        rank_feature=labels
+                        rank_feature=labels,
+                        tag_kwd=tags,
                     )
 
         if use_kg:

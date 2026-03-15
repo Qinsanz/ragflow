@@ -8,19 +8,19 @@ mysql:
   name: 'rag_flow'
   user: 'root'
   password: 'infini_rag_flow'
-  host: 'localhost'
-  port: 5455
+  host: '192.168.0.234'
+  port: 29306
   max_connections: 900
   stale_timeout: 300
   max_allowed_packet: 1073741824
 minio:
   user: 'rag_flow'
   password: 'infini_rag_flow'
-  host: 'localhost:9000'
+  host: '192.168.0.234:29000'
   bucket: ''
   prefix_path: ''
 es:
-  hosts: 'http://localhost:1200'
+  hosts: 'http://192.168.0.234:29200'
   username: 'elastic'
   password: 'infini_rag_flow'
 os:
@@ -43,7 +43,7 @@ redis:
   db: 1
   username: ''
   password: 'infini_rag_flow'
-  host: 'localhost:6379'
+  host: '192.168.0.234:26379'
 task_executor:
   message_queue_type: 'redis'
 user_default_llm:
