@@ -7,6 +7,10 @@ RUN npm run build
 
 FROM swr.cn-north-4.myhuaweicloud.com/infiniflow/ragflow:v0.24.0
 
+# 复制依赖配置并重新安装 Python 依赖
+COPY pyproject.toml uv.lock /ragflow/
+RUN cd /ragflow && uv sync --python 3.12 --frozen
+
 # 复制修改后的代码
 COPY api /ragflow/api
 COPY rag /ragflow/rag
