@@ -173,7 +173,14 @@ class InfinityConnectionBase(DocStoreConnection):
 
         cond = list()
         for k, v in condition.items():
-            if not isinstance(k, str) or not v:
+            if not isinstance(k, str):
+                continue
+            # Handle tag_kwd with empty list specially - filter for documents with no tags
+            if k == "tag_kwd" and isinstance(v, list) and len(v) == 0:
+                # Filter for documents where tag_kwd is empty or doesn't exist
+                cond.append(f"({k} IS NULL OR {k} = '' OR {k} = '[]')")
+                continue
+            if not v:
                 continue
             if self.field_keyword(k):
                 if isinstance(v, list):
@@ -181,13 +188,28 @@ class InfinityConnectionBase(DocStoreConnection):
                     for item in v:
                         if isinstance(item, str):
                             item = item.replace("'", "''")
-                        inCond.append(f"filter_fulltext('{self.convert_matching_field(k)}', '{item}')")
+
+                        # 同时使用两种方法查询，提高匹配成功率
+                        # 1. 使用 filter_fulltext（分词查询）
+                        converted_field = self.convert_matching_field(k)
+                        ft_cond = f"filter_fulltext('{converted_field}', '{item}')"
+
+                        # 2. 使用 LIKE 查询（精确匹配）
+                        like_cond = f"{k} LIKE '%{item}%'"
+
+                        # 用 OR 连接，只要其中一个匹配成功即可
+                        inCond.append(f"({ft_cond} OR {like_cond})")
+
                     if inCond:
                         strInCond = " or ".join(inCond)
                         strInCond = f"({strInCond})"
                         cond.append(strInCond)
                 else:
-                    cond.append(f"filter_fulltext('{self.convert_matching_field(k)}', '{v}')")
+                    # 同时使用两种方法查询
+                    converted_field = self.convert_matching_field(k)
+                    ft_cond = f"filter_fulltext('{converted_field}', '{v}')"
+                    like_cond = f"{k} LIKE '%{v}%'"
+                    cond.append(f"({ft_cond} OR {like_cond})")
             elif isinstance(v, list):
                 inCond = list()
                 for item in v:

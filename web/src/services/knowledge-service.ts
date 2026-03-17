@@ -251,8 +251,11 @@ export const renameTag = (
   { fromTag, toTag }: IRenameTag,
 ) => post(api.renameTag(knowledgeId), { fromTag, toTag });
 
-export function getKnowledgeGraph(knowledgeId: string) {
-  return request.get(api.getKnowledgeGraph(knowledgeId));
+export function getKnowledgeGraph(
+  knowledgeId: string,
+  params?: { tags?: string; doc_ids?: string },
+) {
+  return request.get(api.getKnowledgeGraph(knowledgeId), { params });
 }
 
 export function deleteKnowledgeGraph(knowledgeId: string) {

@@ -1,9 +1,12 @@
 import { DatasetMetadata } from '@/constants/chat';
 import { useTranslate } from '@/hooks/common-hooks';
+import { useFetchTagListByKnowledgeIds } from '@/hooks/use-knowledge-request';
+import { useEffect, useState } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { z } from 'zod';
 import { SelectWithSearch } from '../originui/select-with-search';
 import { RAGFlowFormItem } from '../ragflow-form';
+import { TagSelector } from '../tag-selector';
 import { MetadataFilterConditions } from './metadata-filter-conditions';
 import { MetadataSemiAutoFields } from './metadata-semi-auto-fields';
 
@@ -37,6 +40,7 @@ export const MetadataFilterSchema = {
           ]),
         )
         .optional(),
+      tag_kwd: z.array(z.string()).optional(),
     })
     .optional(),
 };
@@ -44,7 +48,8 @@ export const MetadataFilterSchema = {
 export function MetadataFilter({
   prefix = '',
   canReference,
-}: MetadataFilterProps) {
+  hideTagSelector = false,
+}: MetadataFilterProps & { hideTagSelector?: boolean }) {
   const { t } = useTranslate('chat');
   const form = useFormContext();
 
@@ -59,6 +64,22 @@ export function MetadataFilter({
     name: methodName,
   });
   const hasKnowledge = Array.isArray(kbIds) && kbIds.length > 0;
+
+  const {
+    list: availableTags,
+    loading: tagsLoading,
+    setKnowledgeIds,
+  } = useFetchTagListByKnowledgeIds();
+
+  const [prevKbIds, setPrevKbIds] = useState<string[]>([]);
+
+  // Update knowledge ids when kbIds changes
+  useEffect(() => {
+    if (hasKnowledge && JSON.stringify(kbIds) !== JSON.stringify(prevKbIds)) {
+      setKnowledgeIds(kbIds);
+      setPrevKbIds(kbIds);
+    }
+  }, [kbIds, prevKbIds, setKnowledgeIds, hasKnowledge]);
 
   const MetadataOptions = Object.values(DatasetMetadata).map((x) => {
     return {
@@ -79,6 +100,22 @@ export function MetadataFilter({
             options={MetadataOptions}
             triggerClassName="!bg-bg-input"
           />
+        </RAGFlowFormItem>
+      )}
+      {hasKnowledge && !hideTagSelector && (
+        <RAGFlowFormItem
+          name={`${prefix}meta_data_filter.tag_kwd`}
+          label={t('fileManager.tags', 'Tags')}
+        >
+          {(field) => (
+            <TagSelector
+              value={field.value || []}
+              onChange={field.onChange}
+              availableTags={availableTags}
+              isLoading={tagsLoading}
+              placeholder={t('fileManager.selectTags', 'Select tags...')}
+            />
+          )}
         </RAGFlowFormItem>
       )}
       {hasKnowledge && metadata === DatasetMetadata.Manual && (

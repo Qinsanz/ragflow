@@ -14,6 +14,7 @@
 #  limitations under the License.
 #
 
+import logging
 import re
 import json
 import time
@@ -136,6 +137,10 @@ class ESConnection(ESConnectionBase):
 
         bool_query = Q("bool", must=[])
         condition["kb_id"] = knowledgebase_ids
+
+        # 调试：打印查询条件
+        logging.debug(f"=== ES Query Condition: {condition} ===")
+
         for k, v in condition.items():
             if k == "available_int":
                 if v == 0:
@@ -143,6 +148,11 @@ class ESConnection(ESConnectionBase):
                 else:
                     bool_query.filter.append(
                         Q("bool", must_not=Q("range", available_int={"lt": 1})))
+                continue
+            # Handle tag_kwd with empty list specially - filter for documents with no tags
+            if k == "tag_kwd" and isinstance(v, list) and len(v) == 0:
+                # Filter for documents where tag_kwd doesn't exist or is empty
+                bool_query.filter.append(Q("bool", must_not=Q("exists", field="tag_kwd")))
                 continue
             if not v:
                 continue
@@ -297,7 +307,9 @@ class ESConnection(ESConnectionBase):
     def update(self, condition: dict, new_value: dict, index_name: str, knowledgebase_id: str) -> bool:
         doc = copy.deepcopy(new_value)
         doc.pop("id", None)
-        condition["kb_id"] = knowledgebase_id
+        # kb_id is stored as a list in ES, so we need to use a list for matching
+        condition["kb_id"] = [knowledgebase_id]
+        self.logger.info(f"ES update called: condition={condition}, new_value={new_value}, index={index_name}, kb_id={knowledgebase_id}")
         if "id" in condition and isinstance(condition["id"], str):
             # update specific single document
             chunk_id = condition["id"]
@@ -362,7 +374,7 @@ class ESConnection(ESConnectionBase):
                 scripts.append(f"ctx._source.{k}={v};")
             elif isinstance(v, list):
                 scripts.append(f"ctx._source.{k}=params.pp_{k};")
-                params[f"pp_{k}"] = json.dumps(v, ensure_ascii=False)
+                params[f"pp_{k}"] = v
             else:
                 raise Exception(
                     f"newValue `{str(k)}={str(v)}` value type is {str(type(v))}, expected to be int, str.")

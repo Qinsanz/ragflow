@@ -54,6 +54,7 @@ export function useChatSettingSchema() {
     ...similarityThresholdSchema,
     ...topnSchema,
     ...MetadataFilterSchema,
+    tags: z.array(z.string()).optional(),
   });
 
   return formSchema;

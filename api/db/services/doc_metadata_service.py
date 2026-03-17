@@ -686,7 +686,15 @@ class DocMetadataService:
 
             if metadata_doc:
                 # Extract and unflatten metadata
-                return cls._extract_metadata(metadata_doc)
+                result = cls._extract_metadata(metadata_doc)
+                # If tags not found in ES/Infinity, use MySQL tags field as fallback
+                if not result.get("tags") and doc.tags:
+                    result["tags"] = doc.tags
+                return result
+
+            # If no metadata in ES/Infinity, return MySQL tags as fallback
+            if doc.tags:
+                return {"tags": doc.tags}
 
             return {}
 
@@ -724,42 +732,72 @@ class DocMetadataService:
             condition = {"kb_id": kb_ids}
             order_by = OrderByExpr()
 
-            # Query with large limit
-            results = settings.docStoreConn.search(
-                select_fields=["*"],  # Get all fields
-                highlight_fields=[],
-                condition=condition,
-                match_expressions=[],
-                order_by=order_by,
-                offset=0,
-                limit=10000,
-                index_names=index_name,
-                knowledgebase_ids=kb_ids
-            )
+            # First get all documents from MySQL to track which ones exist
+            docs_from_mysql = (Document
+                               .select(Document.id, Document.tags)
+                               .where(Document.kb_id.in_(kb_ids)))
+            doc_ids_from_mysql = {doc.id: doc for doc in docs_from_mysql}
 
-            logging.debug(f"[get_flatted_meta_by_kbs] index_name: {index_name}, kb_ids: {kb_ids}")
-            logging.debug(f"[get_flatted_meta_by_kbs] results type: {type(results)}")
+            # Track which documents we've already processed from ES
+            processed_doc_ids = set()
 
             # Aggregate metadata
             meta = {}
 
-            # Use helper to iterate over results in any format
-            for doc_id, doc in cls._iter_search_results(results):
-                # Extract metadata fields (exclude system fields)
-                doc_meta = cls._extract_metadata(doc)
+            # Try to get metadata from ES/Infinity
+            try:
+                results = settings.docStoreConn.search(
+                    select_fields=["*"],  # Get all fields
+                    highlight_fields=[],
+                    condition=condition,
+                    match_expressions=[],
+                    order_by=order_by,
+                    offset=0,
+                    limit=10000,
+                    index_names=index_name,
+                    knowledgebase_ids=kb_ids
+                )
 
-                for k, v in doc_meta.items():
-                    if k not in meta:
-                        meta[k] = {}
+                logging.debug(f"[get_flatted_meta_by_kbs] index_name: {index_name}, kb_ids: {kb_ids}")
+                logging.debug(f"[get_flatted_meta_by_kbs] results type: {type(results)}")
 
-                    values = v if isinstance(v, list) else [v]
-                    for vv in values:
-                        if vv is None:
-                            continue
-                        sv = str(vv)
-                        if sv not in meta[k]:
-                            meta[k][sv] = []
-                        meta[k][sv].append(doc_id)
+                # Use helper to iterate over results in any format
+                for doc_id, doc in cls._iter_search_results(results):
+                    processed_doc_ids.add(doc_id)
+                    # Extract metadata fields (exclude system fields)
+                    doc_meta = cls._extract_metadata(doc)
+
+                    # If tags not found in ES/Infinity, use MySQL tags as fallback
+                    if not doc_meta.get("tags") and doc_id in doc_ids_from_mysql:
+                        mysql_doc = doc_ids_from_mysql[doc_id]
+                        if mysql_doc.tags:
+                            doc_meta["tags"] = mysql_doc.tags
+
+                    for k, v in doc_meta.items():
+                        if k not in meta:
+                            meta[k] = {}
+
+                        values = v if isinstance(v, list) else [v]
+                        for vv in values:
+                            if vv is None:
+                                continue
+                            sv = str(vv)
+                            if sv not in meta[k]:
+                                meta[k][sv] = []
+                            meta[k][sv].append(doc_id)
+            except Exception as es_e:
+                logging.warning(f"Failed to get metadata from ES/Infinity, falling back to MySQL only: {es_e}")
+
+            # Now process documents that weren't in ES/Infinity but exist in MySQL
+            for doc_id, mysql_doc in doc_ids_from_mysql.items():
+                if doc_id not in processed_doc_ids and mysql_doc.tags:
+                    # Add tags from MySQL
+                    if "tags" not in meta:
+                        meta["tags"] = {}
+                    for tag in mysql_doc.tags:
+                        if tag not in meta["tags"]:
+                            meta["tags"][tag] = []
+                        meta["tags"][tag].append(doc_id)
 
             logging.debug(f"[get_flatted_meta_by_kbs] KBs: {kb_ids}, Returning metadata: {meta}")
             return meta

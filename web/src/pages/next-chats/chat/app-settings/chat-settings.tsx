@@ -64,7 +64,9 @@ export function ChatSettings({ hasSingleChatBox }: ChatSettingsProps) {
       meta_data_filter: {
         method: DatasetMetadata.Disabled,
         manual: [],
+        tag_kwd: [],
       },
+      tags: [],
     },
   });
 

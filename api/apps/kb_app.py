@@ -409,21 +409,47 @@ async def rename_tags(kb_id):
 @manager.route('/<kb_id>/knowledge_graph', methods=['GET'])  # noqa: F821
 @login_required
 async def knowledge_graph(kb_id):
+    """获取知识图谱，支持 tags 和 doc_ids 筛选
+
+    筛选层级:
+    - kb_id: 必传 (路径参数)
+    - tags: 可选，tags 标签列表
+    - doc_ids: 可选，文档 ID 列表
+    - tags 和 doc_ids 可以不传、传任意一个、或都传
+    """
     if not KnowledgebaseService.accessible(kb_id, current_user.id):
         return get_json_result(
             data=False,
             message='No authorization.',
             code=RetCode.AUTHENTICATION_ERROR
         )
+
+    # 获取查询参数
+    tags = request.args.get("tags", "")
+    doc_ids = request.args.get("doc_ids", "")
+
     _, kb = KnowledgebaseService.get_by_id(kb_id)
+
+    # 构建检索请求
     req = {
         "kb_id": [kb_id],
         "knowledge_graph_kwd": ["graph"]
     }
 
+    # 解析并添加 doc_ids 过滤条件
+    if doc_ids:
+        req["doc_ids"] = [id.strip() for id in doc_ids.split(",") if id.strip()]
+
+    # 解析并添加 tags 过滤条件
+    if tags:
+        tag_list = [tag.strip() for tag in tags.split(",") if tag.strip()]
+        if tag_list:
+            req["tag_kwd"] = tag_list
+
     obj = {"graph": {}, "mind_map": {}}
     if not settings.docStoreConn.index_exist(search.index_name(kb.tenant_id), kb_id):
         return get_json_result(data=obj)
+
     sres = await settings.retriever.search(req, search.index_name(kb.tenant_id), [kb_id])
     if not len(sres.ids):
         return get_json_result(data=obj)

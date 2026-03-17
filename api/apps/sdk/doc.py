@@ -1606,6 +1606,11 @@ async def retrieval_test(tenant_id):
               items:
                 type: string
               description: List of document IDs to filter.
+            tags:
+              type: array
+              items:
+                type: string
+              description: List of tags to filter chunks. Alternative to passing large document_ids lists.
             similarity_threshold:
               type: number
               format: float
@@ -1684,6 +1689,15 @@ async def retrieval_test(tenant_id):
     if not question:
         return get_result(data={"total": 0, "chunks": [], "doc_aggs": {}})
     doc_ids = req.get("document_ids", [])
+    tags = req.get("tags", None)
+    if tags is not None and isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except Exception:
+            tags = None
+    # Empty list means "no filter", not "filter for docs without tags"
+    if isinstance(tags, list) and len(tags) == 0:
+        tags = None
     use_kg = req.get("use_kg", False)
     toc_enhance = req.get("toc_enhance", False)
     langs = req.get("cross_languages", [])
@@ -1763,6 +1777,7 @@ async def retrieval_test(tenant_id):
             rerank_mdl=rerank_mdl,
             highlight=highlight,
             rank_feature=label_question(question, kbs),
+            tag_kwd=tags,
         )
         if toc_enhance:
             chat_model_config = get_tenant_default_model_by_type(kb.tenant_id, LLMType.CHAT)

@@ -401,13 +401,21 @@ async def retrieval_test():
     use_kg = req.get("use_kg", False)
     top = int(req.get("top_k", 1024))
     langs = req.get("cross_languages", [])
-    tags = req.get("tags", [])
-    if tags and isinstance(tags, str):
+    tags = req.get("tags", None)
+    if tags is None:
+        # Check if tag_kwd is provided in meta_data_filter
+        meta_filter = req.get("meta_data_filter", {})
+        if meta_filter and isinstance(meta_filter, dict):
+            tags = meta_filter.get("tag_kwd", None)
+    if tags is not None and isinstance(tags, str):
         try:
             tags = json.loads(tags)
         except Exception as e:
             logging.error(f"Failed to parse tags: {e}")
-            tags = []
+            tags = None
+    # Empty list means "no filter", not "filter for docs without tags"
+    if isinstance(tags, list) and len(tags) == 0:
+        tags = None
     user_id = current_user.id
 
     async def _retrieval():

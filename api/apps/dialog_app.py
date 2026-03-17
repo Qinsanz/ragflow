@@ -70,6 +70,7 @@ async def set_dialog():
     vector_similarity_weight = dialog_info.get("vector_similarity_weight", 0.3)
     llm_setting = dialog_info.get("llm_setting", {})
     meta_data_filter = dialog_info.get("meta_data_filter", {})
+    tags = dialog_info.get("tags", [])
     prompt_config = dialog_info["prompt_config"]
 
     # Set default parameters for datasets with knowledge retrieval
@@ -121,6 +122,7 @@ async def set_dialog():
                 "llm_setting": llm_setting,
                 "prompt_config": prompt_config,
                 "meta_data_filter": meta_data_filter,
+                "tags": tags,
                 "top_n": top_n,
                 "top_k": top_k,
                 "rerank_id": rerank_id,

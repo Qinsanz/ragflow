@@ -40,7 +40,9 @@ class Base(ABC):
     def _normalize_rank(rank: np.ndarray) -> np.ndarray:
         """
         Normalize rank values to the range 0 to 1.
-        Avoids division by zero if all ranks are identical.
+        When all scores are identical or nearly identical, assign a uniform
+        mid-range score (0.5) instead of zeroing them out, so that downstream
+        threshold filtering does not discard every result.
         """
         min_rank = np.min(rank)
         max_rank = np.max(rank)
@@ -48,7 +50,8 @@ class Base(ABC):
         if not np.isclose(min_rank, max_rank, atol=1e-3):
             rank = (rank - min_rank) / (max_rank - min_rank)
         else:
-            rank = np.zeros_like(rank)
+            # All scores are nearly identical – treat them as equally relevant
+            rank = np.full_like(rank, 0.5 if max_rank > 0 else 0.0)
 
         return rank
 

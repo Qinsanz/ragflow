@@ -24,7 +24,7 @@ from api.apps import current_user, login_required
 from api.common.check_team_permission import check_kb_team_permission
 from api.constants import FILE_NAME_LEN_LIMIT, IMG_BASE64_PREFIX
 from api.db import VALID_FILE_TYPES, FileType
-from api.db.db_models import Task
+from api.db.db_models import Task, Document, Knowledgebase
 from api.db.services import duplicate_name
 from api.db.services.document_service import DocumentService, doc_upload_and_parse
 from api.db.services.doc_metadata_service import DocMetadataService
@@ -970,7 +970,65 @@ async def update_tags():
         if not e:
             return get_data_error_result(message="Document not found!")
 
+        # Update MySQL tags
         DocumentService.update_by_id(doc_id, {"tags": tags})
+
+        # Get tenant_id from Knowledgebase table
+        doc_info = Document.select(Document, Knowledgebase.tenant_id).join(
+            Knowledgebase, on=(Knowledgebase.id == Document.kb_id)
+        ).where(Document.id == doc_id).first()
+
+        if not doc_info:
+            return get_data_error_result(message="Document not found!")
+
+        tenant_id = doc_info.knowledgebase.tenant_id
+        kb_id = doc_info.kb_id
+
+        # Get existing metadata first (outside try blocks for scope)
+        existing_meta = DocMetadataService.get_document_metadata(doc_id)
+        old_tags = existing_meta.get("tags", [])
+
+        # Update document metadata in ES/Infinity
+        try:
+            # Get tenant and kb information
+            index_name = f"ragflow_doc_meta_{tenant_id}"
+
+            # Update tags
+            existing_meta["tags"] = tags
+
+            # Save updated metadata
+            # First, check if metadata index exists
+            if not settings.docStoreConn.index_exist(index_name, ""):
+                settings.docStoreConn.create_doc_meta_idx(index_name)
+
+            # Prepare metadata document
+            meta_doc = {
+                "id": doc_id,
+                "kb_id": kb_id,
+                "meta_fields": json.dumps(existing_meta)
+            }
+
+            # Upsert the metadata (ES insert uses 'index' which is upsert behavior)
+            settings.docStoreConn.insert([meta_doc], index_name, "")
+        except Exception as meta_e:
+            logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
+
+        # Update tag_kwd in document chunks
+        try:
+            index_name = search.index_name(tenant_id)
+            # Directly replace tag_kwd since tags is a complete list, not incremental
+            # Note: kb_id is added to condition automatically by update() method, but we add it explicitly for clarity
+            logging.info(f"Updating chunk tags for doc {doc_id}, index={index_name}, kb_id={kb_id}, tags={tags}")
+            result = settings.docStoreConn.update(
+                {"doc_id": doc_id, "kb_id": kb_id},  # condition includes kb_id for safety
+                {"tag_kwd": tags},
+                index_name,
+                kb_id
+            )
+            logging.info(f"Update chunk tags result: {result}")
+        except Exception as chunk_e:
+            logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
+
         return get_json_result(data=True)
     except Exception as e:
         return server_error_response(e)
@@ -978,7 +1036,7 @@ async def update_tags():
 
 @manager.route("/bulk_update_tags", methods=["POST"])  # noqa: F821
 @login_required
-@validate_request("doc_ids", "tags")
+@validate_request("doc_ids")
 async def bulk_update_tags():
     """
     Bulk update tags for multiple documents.
@@ -998,6 +1056,15 @@ async def bulk_update_tags():
 
     # Check if tags is provided (set mode) or add/remove mode
     set_mode = tags is not None
+
+    # Must provide at least one operation
+    if not set_mode and not add_tags and not remove_tags:
+        return get_json_result(data=False, message="At least one of 'tags', 'add_tags', or 'remove_tags' must be provided.", code=RetCode.ARGUMENT_ERROR)
+
+    # Warn if set mode is combined with add/remove (set mode takes precedence)
+    if set_mode and (add_tags or remove_tags):
+        add_tags = []
+        remove_tags = []
 
     if not isinstance(doc_ids, list) or len(doc_ids) == 0:
         return get_json_result(data=False, message="doc_ids must be a non-empty array.", code=RetCode.ARGUMENT_ERROR)
@@ -1038,7 +1105,62 @@ async def bulk_update_tags():
                 if remove_tags:
                     new_tags = [t for t in new_tags if t not in remove_tags]
 
+            # Update MySQL tags
             DocumentService.update_by_id(doc_id, {"tags": new_tags})
+
+            # Get tenant_id and kb_id from Knowledgebase table
+            doc_info = Document.select(Document, Knowledgebase.tenant_id, Knowledgebase.id.alias("kb_id")).join(
+                Knowledgebase, on=(Knowledgebase.id == Document.kb_id)
+            ).where(Document.id == doc_id).first()
+
+            if not doc_info:
+                continue  # Skip non-existent documents
+
+            tenant_id = doc_info.knowledgebase.tenant_id
+            kb_id = doc_info.kb_id
+
+            # Get existing metadata first (outside try blocks for scope)
+            existing_meta = DocMetadataService.get_document_metadata(doc_id)
+            old_tags = existing_meta.get("tags", [])
+
+            # Update document metadata in ES/Infinity
+            try:
+                # Get tenant and kb information
+                index_name = f"ragflow_doc_meta_{tenant_id}"
+
+                # Update tags
+                existing_meta["tags"] = new_tags
+
+                # Save updated metadata
+                # First, check if metadata index exists
+                if not settings.docStoreConn.index_exist(index_name, ""):
+                    settings.docStoreConn.create_doc_meta_idx(index_name)
+
+                # Prepare metadata document
+                meta_doc = {
+                    "id": doc_id,
+                    "kb_id": kb_id,
+                    "meta_fields": json.dumps(existing_meta)
+                }
+
+                # Upsert the metadata
+                settings.docStoreConn.upsert([meta_doc], index_name, "")
+            except Exception as meta_e:
+                logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
+
+            # Update tag_kwd in document chunks
+            try:
+                index_name = search.index_name(tenant_id)
+                # Directly replace tag_kwd since new_tags is a complete list, not incremental
+                settings.docStoreConn.update(
+                    {"doc_id": doc_id, "kb_id": kb_id},  # condition includes kb_id for safety
+                    {"tag_kwd": new_tags},
+                    index_name,
+                    kb_id
+                )
+            except Exception as chunk_e:
+                logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
+
             updated_count += 1
 
         return get_json_result(data={"updated_count": updated_count})

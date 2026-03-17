@@ -4,6 +4,7 @@ import { AvatarUpload } from '@/components/avatar-upload';
 import { KnowledgeBaseFormField } from '@/components/knowledge-base-item';
 import { MetadataFilter } from '@/components/metadata-filter';
 import { SwitchFormField } from '@/components/switch-fom-field';
+import { TagSelector } from '@/components/tag-selector';
 import { TavilyFormField } from '@/components/tavily-form-field';
 import { TOCEnhanceFormField } from '@/components/toc-enhance-form-field';
 import {
@@ -16,16 +17,37 @@ import {
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { useTranslate } from '@/hooks/common-hooks';
+import { useFetchTagListByKnowledgeIds } from '@/hooks/use-knowledge-request';
 import { getDirAttribute } from '@/utils/text-direction';
+import { useEffect, useState } from 'react';
 import { useFormContext } from 'react-hook-form';
 
 export default function ChatBasicSetting() {
   const { t } = useTranslate('chat');
+  const { t: tCommon } = useTranslate('fileManager');
   const form = useFormContext();
   const nameValue = form.watch('name');
   const descriptionValue = form.watch('description');
   const emptyResponseValue = form.watch('prompt_config.empty_response');
   const prologueValue = form.watch('prompt_config.prologue');
+  const kbIds = form.watch('kb_ids') || [];
+  const {
+    list: availableTags,
+    loading: tagsLoading,
+    setKnowledgeIds,
+  } = useFetchTagListByKnowledgeIds();
+  const [prevKbIds, setPrevKbIds] = useState<string[]>([]);
+
+  // Update tag list when kb_ids changes
+  useEffect(() => {
+    if (
+      kbIds.length > 0 &&
+      JSON.stringify(kbIds) !== JSON.stringify(prevKbIds)
+    ) {
+      setKnowledgeIds(kbIds);
+      setPrevKbIds(kbIds);
+    }
+  }, [kbIds, prevKbIds, setKnowledgeIds]);
 
   return (
     <div className="space-y-8">
@@ -129,6 +151,25 @@ export default function ChatBasicSetting() {
       <TOCEnhanceFormField name="prompt_config.toc_enhance"></TOCEnhanceFormField>
       <TavilyFormField></TavilyFormField>
       <KnowledgeBaseFormField></KnowledgeBaseFormField>
+      <FormField
+        control={form.control}
+        name="tags"
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{tCommon('tags')}</FormLabel>
+            <FormControl>
+              <TagSelector
+                value={field.value}
+                onChange={field.onChange}
+                availableTags={availableTags}
+                isLoading={tagsLoading}
+                placeholder={tCommon('selectTags', 'Select tags...')}
+              />
+            </FormControl>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
       <MetadataFilter></MetadataFilter>
     </div>
   );

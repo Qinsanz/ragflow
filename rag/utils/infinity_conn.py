@@ -153,6 +153,7 @@ class InfinityConnection(InfinityConnectionBase):
             filter_cond = None
             filter_fulltext = ""
             if condition:
+                self.logger.debug(f"Original search condition: {condition}")
                 # Remove kb_id filter for Infinity (it uses table separation instead)
                 condition = {k: v for k, v in condition.items() if k != "kb_id"}
 
@@ -165,6 +166,7 @@ class InfinityConnection(InfinityConnectionBase):
                     for table_name in table_names_to_search:
                         try:
                             filter_cond = self.equivalent_condition_to_str(condition, db_instance.get_table(table_name))
+                            self.logger.debug(f"Final filter condition for table {table_name}: {filter_cond}")
                             table_found = True
                             break
                         except Exception:
@@ -465,6 +467,7 @@ class InfinityConnection(InfinityConnectionBase):
         #     logger.info(f"update position_int: {newValue['position_int']}")
         inf_conn = self.connPool.get_conn()
         try:
+            self.logger.info(f"Infinity update called: condition={condition}, new_value={new_value}, index={index_name}, kb_id={knowledgebase_id}")
             db_instance = inf_conn.get_database(self.dbName)
             if index_name.startswith("ragflow_doc_meta_"):
                 table_name = index_name

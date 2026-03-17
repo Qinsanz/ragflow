@@ -10,6 +10,7 @@ import {
   MetadataFilterSchema,
 } from '@/components/metadata-filter';
 import { SimilaritySliderFormField } from '@/components/similarity-slider';
+import { TagSelector } from '@/components/tag-selector';
 import { Button } from '@/components/ui/button';
 import { SingleFormSlider } from '@/components/ui/dual-range-slider';
 import {
@@ -29,7 +30,10 @@ import { RAGFlowSelect } from '@/components/ui/select';
 import { Spin } from '@/components/ui/spin';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
-import { useFetchKnowledgeList } from '@/hooks/use-knowledge-request';
+import {
+  useFetchKnowledgeList,
+  useFetchTagList,
+} from '@/hooks/use-knowledge-request';
 import {
   useComposeLlmOptionsByModelTypes,
   useSelectLlmOptionsByModelType,
@@ -82,6 +86,7 @@ const SearchSettingFormSchema = z
       related_search: z.boolean(),
       query_mindmap: z.boolean(),
       ...MetadataFilterSchema,
+      tags: z.array(z.string()).optional(),
     }),
   })
   .superRefine((data, ctx) => {
@@ -160,6 +165,7 @@ const SearchSetting: React.FC<SearchSettingProps> = ({
         related_search: search_config?.related_search || false,
         query_mindmap: search_config?.query_mindmap || false,
         meta_data_filter: search_config?.meta_data_filter,
+        tags: search_config?.tags || [],
       },
     });
   }, [data, search_config, llm_setting, formMethods, descriptionDefaultValue]);
@@ -179,6 +185,7 @@ const SearchSetting: React.FC<SearchSettingProps> = ({
   }, [open]);
 
   const { list: datasetListOrigin } = useFetchKnowledgeList();
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList();
 
   useEffect(() => {
     const datasetListMap = datasetListOrigin.map((item: IKnowledge) => {
@@ -409,6 +416,28 @@ const SearchSetting: React.FC<SearchSettingProps> = ({
                 </FormItem>
               )}
             />
+            <FormField
+              control={formMethods.control}
+              name="search_config.tags"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('fileManager.tags')}</FormLabel>
+                  <FormControl>
+                    <TagSelector
+                      value={field.value}
+                      onChange={field.onChange}
+                      availableTags={availableTags}
+                      isLoading={tagsLoading}
+                      placeholder={t(
+                        'fileManager.selectTags',
+                        'Select tags...',
+                      )}
+                    />
+                  </FormControl>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
             <MetadataFilter prefix="search_config."></MetadataFilter>
             <SimilaritySliderFormField
               isTooltipShown
@@ -570,6 +599,28 @@ const SearchSetting: React.FC<SearchSettingProps> = ({
                     />
                   </FormControl>
                   <FormLabel>{t('search.showQueryMindmap')}</FormLabel>
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={formMethods.control}
+              name="search_config.tags"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('fileManager.tags')}</FormLabel>
+                  <FormControl>
+                    <TagSelector
+                      value={field.value}
+                      onChange={field.onChange}
+                      availableTags={availableTags}
+                      isLoading={tagsLoading}
+                      placeholder={t(
+                        'fileManager.selectTags',
+                        'Select tags...',
+                      )}
+                    />
+                  </FormControl>
+                  <FormMessage />
                 </FormItem>
               )}
             />

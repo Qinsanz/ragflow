@@ -60,15 +60,26 @@ class Dealer:
         return MatchDenseExpr(vector_column_name, embedding_data, 'float', 'cosine', topk, {"similarity": similarity})
 
     def get_filters(self, req):
+        # 调试：打印传入的 req
+        logging.debug(f"=== Search get_filters req: {req} ===")
+
         condition = dict()
         for key, field in {"kb_ids": "kb_id", "doc_ids": "doc_id"}.items():
-            if key in req and req[key] is not None:
+            if key in req and req[key] is not None and req[key]:
                 condition[field] = req[key]
         # TODO(yzc): `available_int` is nullable however infinity doesn't support nullable columns.
         for key in ["knowledge_graph_kwd", "available_int", "entity_kwd", "from_entity_kwd", "to_entity_kwd",
-                    "removed_kwd", "tag_kwd"]:
-            if key in req and req[key] is not None:
+                    "removed_kwd"]:
+            if key in req and req[key] is not None and req[key]:
                 condition[key] = req[key]
+        # Handle tag_kwd separately to support empty list for "no tags" filtering
+        if "tag_kwd" in req and req["tag_kwd"] is not None:
+            if isinstance(req["tag_kwd"], list):
+                # Empty list means filter for documents with no tags
+                # Non-empty list means filter for documents with specific tags
+                condition["tag_kwd"] = req["tag_kwd"]
+            else:
+                condition["tag_kwd"] = req["tag_kwd"]
         return condition
 
     async def search(self, req, idx_names: str | list[str],
@@ -92,7 +103,7 @@ class Dealer:
                       ["docnm_kwd", "content_ltks", "kb_id", "img_id", "title_tks", "important_kwd", "position_int",
                        "doc_id", "page_num_int", "top_int", "create_timestamp_flt", "knowledge_graph_kwd",
                        "question_kwd", "question_tks", "doc_type_kwd",
-                       "available_int", "content_with_weight", "mom_id", PAGERANK_FLD, TAG_FLD])
+                       "available_int", "content_with_weight", "mom_id", PAGERANK_FLD, TAG_FLD, "tag_kwd"])
         kwds = set([])
 
         qst = req.get("question", "")
@@ -349,13 +360,20 @@ class Dealer:
             ins_tw.append(tks)
 
         tksim = self.qryr.token_similarity(keywords, ins_tw)
-        vtsim, _ = rerank_mdl.similarity(query, [remove_redundant_spaces(" ".join(tks)) for tks in ins_tw])
+        try:
+            vtsim, _ = rerank_mdl.similarity(query, [remove_redundant_spaces(" ".join(tks)) for tks in ins_tw])
+        except Exception as e:
+            logging.warning(f"Rerank model call failed, falling back to token similarity only: {e}")
+            vtsim = np.zeros(len(ins_tw), dtype=float)
         ## For rank feature(tag_fea) scores.
         rank_fea = self._rank_feature_scores(rank_feature, sres)
 
         return tkweight * np.array(tksim) + vtweight * vtsim + rank_fea, tksim, vtsim
 
-    def hybrid_similarity(self, ans_embd, ins_embd, ans, inst):
+    def hybrid_similarity(self, ans_embd, ins_embd,
+                          
+                          
+                          ans, inst):
         return self.qryr.hybrid_similarity(ans_embd,
                                            ins_embd,
                                            rag_tokenizer.tokenize(ans).split(),
@@ -440,6 +458,13 @@ class Dealer:
 
         # When vector_similarity_weight is 0, similarity_threshold is not meaningful for term-only scores.
         post_threshold = 0.0 if vector_similarity_weight <= 0 else similarity_threshold
+
+        # When a rerank model is used, its scores are on a different scale than
+        # the cosine-similarity scores the threshold was calibrated for.  Applying
+        # the same threshold would incorrectly discard valid results.  Disable the
+        # threshold in this case and rely on the rerank model's ordering instead.
+        if rerank_mdl:
+            post_threshold = 0.0
 
         # When doc_ids is explicitly provided (metadata or document filtering), bypass threshold
         # User wants those specific documents regardless of their relevance score
