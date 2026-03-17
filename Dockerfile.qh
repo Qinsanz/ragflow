@@ -3,6 +3,7 @@ FROM swr.cn-north-4.myhuaweicloud.com/infiniflow/ragflow:v0.24.0
 # 复制修改后的代码
 COPY api /ragflow/api
 COPY rag /ragflow/rag
+COPY common /ragflow/common
 COPY web/dist /ragflow/web/dist
 COPY conf /ragflow/conf
 
