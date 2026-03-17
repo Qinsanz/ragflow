@@ -1,4 +1,4 @@
-FROM registry.npmmirror.com/node:20 AS frontend
+FROM node:20 AS frontend
 WORKDIR /build
 COPY web/package.json web/package-lock.json ./
 RUN npm install
