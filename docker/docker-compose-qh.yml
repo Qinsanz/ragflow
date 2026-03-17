@@ -1,9 +1,6 @@
 services:
   ragflow-qh:
     container_name: docker-ragflow-qh
-    depends_on:
-      mysql:
-        condition: service_healthy
     image: ragflow:qh
     command:
       - --enable-adminserver
@@ -26,3 +23,8 @@ services:
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+networks:
+  ragflow:
+    name: docker_ragflow
+    external: true
