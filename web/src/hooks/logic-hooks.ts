@@ -14,7 +14,6 @@ import {
 import { IKnowledgeFile } from '@/interfaces/database/knowledge';
 import { changeLanguageAsync } from '@/locales/config';
 import api from '@/utils/api';
-import { getApiBaseUrl } from '@/utils/app-config';
 import { getAuthorization } from '@/utils/authorization-util';
 import { buildMessageUuid } from '@/utils/chat';
 import axios from 'axios';
@@ -208,19 +207,6 @@ function useSetDoneRecord() {
   };
 }
 
-// 辅助函数：构建完整的 API URL
-const buildApiUrl = (url: string): string => {
-  if (url.startsWith('http') || url.startsWith('//')) {
-    return url;
-  }
-  const apiBaseUrl = getApiBaseUrl();
-  if (!apiBaseUrl) {
-    return url;
-  }
-  const normalizedUrl = url.startsWith('/') ? url : `/${url}`;
-  return `${apiBaseUrl}${normalizedUrl}`;
-};
-
 export const useSendMessageWithSse = (
   url: string = api.completeConversation,
 ) => {
@@ -264,8 +250,7 @@ export const useSendMessageWithSse = (
       initializeSseRef();
       try {
         setDoneValue(body, false);
-        const finalUrl = buildApiUrl(url);
-        const response = await fetch(finalUrl, {
+        const response = await fetch(url, {
           method: 'POST',
           headers: {
             [Authorization]: getAuthorization(),

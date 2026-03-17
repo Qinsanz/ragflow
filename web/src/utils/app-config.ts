@@ -4,15 +4,14 @@
 
 export interface AppConfig {
   appName: string;
-  apiBaseUrl: string;
   apiToken: string;
 }
 
 // 默认配置（作为后备）
+// apiToken 为空时走正常登录模式，配置后使用系统级 token（嵌入模式）
 const defaultConfig: AppConfig = {
   appName: 'RAGFlow',
-  apiBaseUrl: 'http://192.168.0.234:29080',
-  apiToken: 'Bearer ragflow-DnEYq5R0mwy4ecrATy7s9TuHS3grtU7cDEP9Lvy8gzY',
+  apiToken: '',
 };
 
 // 当前运行时配置
@@ -83,14 +82,8 @@ export function getAppConfig(): AppConfig {
 }
 
 /**
- * 获取 API Base URL
- */
-export function getApiBaseUrl(): string {
-  return runtimeConfig.apiBaseUrl;
-}
-
-/**
- * 获取 API Token
+ * 获取 API Token（嵌入模式的系统级 token）
+ * 返回空字符串表示走正常登录模式
  */
 export function getApiToken(): string {
   return runtimeConfig.apiToken;

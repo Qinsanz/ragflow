@@ -1,3 +1,5 @@
 {
-  "appName": "RAGFlow"
+  "appName": "RAGFlow",
+  "apiBaseUrl": "http://192.168.0.234:29080",
+  "apiToken": ""
 }

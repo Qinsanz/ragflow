@@ -1,5 +1,4 @@
 {
   "appName": "RAGFlow",
-  "apiBaseUrl": "http://192.168.0.234:29080",
-  "apiToken": "Bearer ragflow-DnEYq5R0mwy4ecrATy7s9TuHS3grtU7cDEP9Lvy8gzY"
+  "apiToken": ""
 }
