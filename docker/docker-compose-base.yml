@@ -5,7 +5,7 @@ services:
       - elasticsearch
     image: elasticsearch:${STACK_VERSION}
     volumes:
-      - esdata01:/usr/share/elasticsearch/data
+      - ${DATA_DIR}/elasticsearch:/usr/share/elasticsearch/data
     ports:
       - ${ES_PORT}:9200
     env_file: .env
@@ -40,7 +40,7 @@ services:
       - opensearch
     image: opensearchproject/opensearch:2.19.1
     volumes:
-      - osdata01:/usr/share/opensearch/data
+      - ${DATA_DIR}/opensearch:/usr/share/opensearch/data
     ports:
       - ${OS_PORT}:9201
     env_file: .env
@@ -77,7 +77,7 @@ services:
       - infinity
     image: infiniflow/infinity:v0.7.0-dev2
     volumes:
-      - infinity_data:/var/infinity
+      - ${DATA_DIR}/infinity:/var/infinity
       - ./infinity_conf.toml:/infinity_conf.toml
     command: ["-f", "/infinity_conf.toml"]
     ports:
@@ -105,9 +105,9 @@ services:
       - oceanbase
     image: oceanbase/oceanbase-ce:4.4.1.0-100000032025101610
     volumes:
-      - ./oceanbase/data:/root/ob
-      - ./oceanbase/conf:/root/.obd/cluster
-      - ./oceanbase/init.d:/root/boot/init.d
+      - ${DATA_DIR}/oceanbase/data:/root/ob
+      - ${DATA_DIR}/oceanbase/conf:/root/.obd/cluster
+      - ${DATA_DIR}/oceanbase/init.d:/root/boot/init.d
     ports:
       - ${OCEANBASE_PORT:-2881}:2881
     env_file: .env
@@ -131,7 +131,7 @@ services:
       - seekdb
     image: oceanbase/seekdb:latest
     volumes:
-      - ./seekdb:/var/lib/oceanbase
+      - ${DATA_DIR}/seekdb:/var/lib/oceanbase
     ports:
       - ${SEEKDB_PORT:-2881}:2881
     env_file: .env
@@ -196,7 +196,7 @@ services:
     ports:
       - ${EXPOSE_MYSQL_PORT}:3306
     volumes:
-      - mysql_data:/var/lib/mysql
+      - ${DATA_DIR}/mysql:/var/lib/mysql
       - ./init.sql:/data/application/init.sql
     networks:
       - ragflow
@@ -219,7 +219,7 @@ services:
       - MINIO_ROOT_USER=${MINIO_USER}
       - MINIO_ROOT_PASSWORD=${MINIO_PASSWORD}
     volumes:
-      - minio_data:/data
+      - ${DATA_DIR}/minio:/data
     networks:
       - ragflow
     restart: unless-stopped
@@ -238,7 +238,7 @@ services:
     ports:
       - ${REDIS_PORT}:6379
     volumes:
-      - redis_data:/data
+      - ${DATA_DIR}/redis:/data
     networks:
       - ragflow
     restart: unless-stopped
@@ -295,7 +295,7 @@ services:
       - ${KIBANA_PORT-5601}:5601
     env_file: .env
     volumes:
-      - kibana_data:/usr/share/kibana/data
+      - ${DATA_DIR}/kibana:/usr/share/kibana/data
     depends_on:
       es01:
         condition: service_started
@@ -310,25 +310,7 @@ services:
 
 
 volumes:
-  esdata01:
-    driver: local
-  osdata01:
-    driver: local
-  infinity_data:
-    driver: local
-  ob_data:
-    driver: local
-  seekdb_data:
-    driver: local
-  mysql_data:
-    driver: local
-  minio_data:
-    driver: local
-  redis_data:
-    driver: local
   tei_data:
-    driver: local
-  kibana_data:
     driver: local
 
 networks:
