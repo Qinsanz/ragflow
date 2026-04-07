@@ -21,6 +21,9 @@ services:
     networks:
       - ragflow
     restart: unless-stopped
+    dns_opt:
+      - "timeout:2"
+      - "attempts:5"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
