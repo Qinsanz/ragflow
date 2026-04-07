@@ -96,6 +96,50 @@ cd docker && docker compose -f docker-compose-qh.yml up -d
 unset http_proxy https_proxy no_proxy
 ```
 
+## 开发环境环境变量配置
+
+在 IntelliJ IDEA 中启动项目时，需配置以下环境变量（Run/Debug Configurations → Environment variables）：
+
+```
+PYTHONUNBUFFERED=1;DOC_BULK_SIZE=4;DOC_ENGINE=elasticsearch;ELASTIC_PASSWORD=infini_rag_flow;EMBEDDING_BATCH_SIZE=16;ES_HOST=192.168.0.234;ES_PORT=29200;LOG_LEVEL=DEBUG;MINIO_CONSOLE_PORT=29001;MINIO_HOST=192.168.0.234;MINIO_PASSWORD=infini_rag_flow;MINIO_PORT=29000;MINIO_USER=rag_flow;MYSQL_DBNAME=rag_flow;MYSQL_HOST=192.168.0.234;MYSQL_PASSWORD=infini_rag_flow;MYSQL_PORT=29306;MYSQL_USER=root;NLTK_DATA=D:\ragflow\nltk_data;PYTHONPATH=D:\ragflow;RAGFLOW_CRYPTO_ENABLED=false;REDIS_HOST=192.168.0.234;REDIS_PASSWORD=infini_rag_flow;REDIS_PORT=26379;REGISTER_ENABLED=1;SANDBOX_ENABLED=0;SVR_HTTP_PORT=9380;SVR_WEB_HTTP_PORT=29080;TEI_HOST=192.168.0.234;TEI_PORT=26380;TZ=America/Chicago
+```
+
+各变量说明：
+
+| 变量 | 值 | 说明 |
+|------|-----|------|
+| `PYTHONUNBUFFERED` | `1` | Python 输出不缓冲 |
+| `DOC_BULK_SIZE` | `4` | 文档批处理大小 |
+| `DOC_ENGINE` | `elasticsearch` | 文档引擎类型 |
+| `ELASTIC_PASSWORD` | `infini_rag_flow` | Elasticsearch 密码 |
+| `EMBEDDING_BATCH_SIZE` | `16` | Embedding 批处理大小 |
+| `ES_HOST` | `192.168.0.234` | Elasticsearch 地址 |
+| `ES_PORT` | `29200` | Elasticsearch 端口 |
+| `LOG_LEVEL` | `DEBUG` | 日志级别 |
+| `MINIO_HOST` | `192.168.0.234` | MinIO 地址 |
+| `MINIO_PORT` | `29000` | MinIO 端口 |
+| `MINIO_CONSOLE_PORT` | `29001` | MinIO 控制台端口 |
+| `MINIO_USER` | `rag_flow` | MinIO 用户名 |
+| `MINIO_PASSWORD` | `infini_rag_flow` | MinIO 密码 |
+| `MYSQL_HOST` | `192.168.0.234` | MySQL 地址 |
+| `MYSQL_PORT` | `29306` | MySQL 端口 |
+| `MYSQL_USER` | `root` | MySQL 用户名 |
+| `MYSQL_PASSWORD` | `infini_rag_flow` | MySQL 密码 |
+| `MYSQL_DBNAME` | `rag_flow` | MySQL 数据库名 |
+| `NLTK_DATA` | `D:\ragflow\nltk_data` | NLTK 数据目录 |
+| `PYTHONPATH` | `D:\ragflow` | Python 模块搜索路径 |
+| `RAGFLOW_CRYPTO_ENABLED` | `false` | 是否启用加密 |
+| `REDIS_HOST` | `192.168.0.234` | Redis 地址 |
+| `REDIS_PORT` | `26379` | Redis 端口 |
+| `REDIS_PASSWORD` | `infini_rag_flow` | Redis 密码 |
+| `REGISTER_ENABLED` | `1` | 是否允许注册 |
+| `SANDBOX_ENABLED` | `0` | 是否启用沙箱 |
+| `SVR_HTTP_PORT` | `9380` | 服务 HTTP 端口 |
+| `SVR_WEB_HTTP_PORT` | `29080` | Web HTTP 端口 |
+| `TEI_HOST` | `192.168.0.234` | TEI 服务地址 |
+| `TEI_PORT` | `26380` | TEI 服务端口 |
+| `TZ` | `America/Chicago` | 时区 |
+
 ## 端口映射
 
 | 服务端口 | 映射端口 | 说明 |
