@@ -158,6 +158,33 @@ class DocumentService(CommonService):
         if suffix:
             docs = docs.where(cls.model.suffix.in_(suffix))
 
+        # High performance tag filter: only query id and tags first, filter then query full fields
+        filtered_doc_ids = None
+        # return_empty_metadata 等同于 has_empty_tags
+        effective_has_empty_tags = has_empty_tags or return_empty_metadata
+        if effective_has_empty_tags or has_non_empty_tags:
+            # Query only id and tags (small fields, no big data in memory)
+            doc_tag_list = list(docs.select(cls.model.id, cls.model.tags).dicts())
+            filtered_doc_ids = []
+            for item in doc_tag_list:
+                doc_tags = item.get('tags', []) or []
+                # Filter out system tags
+                user_tags = [tag for tag in doc_tags if not (
+                    tag.startswith('dir_') or
+                    tag.startswith('fileId_') or
+                    tag.startswith('auth_')
+                )]
+                if effective_has_empty_tags and len(user_tags) == 0:
+                    filtered_doc_ids.append(item['id'])
+                elif has_non_empty_tags and len(user_tags) > 0:
+                    filtered_doc_ids.append(item['id'])
+            # Add doc id filter
+            if filtered_doc_ids:
+                docs = docs.where(cls.model.id.in_(filtered_doc_ids))
+            else:
+                # No matching docs, return empty
+                return [], 0
+
         metadata_map = {}
         if return_empty_metadata:
             metadata_map = DocMetadataService.get_metadata_for_documents(None, kb_id)
@@ -182,14 +209,20 @@ class DocumentService(CommonService):
                     filtered_docs.append(doc)
             docs_list = filtered_docs
 
-        # Filter by empty/non-empty tags if needed
+        # Filter by empty/non-empty tags if needed (official original logic, kept as double insurance)
         if has_empty_tags or has_non_empty_tags:
             filtered_docs = []
             for doc in docs_list:
                 doc_tags = doc.get('tags', []) or []
-                if has_empty_tags and len(doc_tags) == 0:
+                # Filter out system tags for this check
+                user_tags = [tag for tag in doc_tags if not (
+                    tag.startswith('dir_') or
+                    tag.startswith('fileId_') or
+                    tag.startswith('auth_')
+                )]
+                if has_empty_tags and len(user_tags) == 0:
                     filtered_docs.append(doc)
-                elif has_non_empty_tags and len(doc_tags) > 0:
+                elif has_non_empty_tags and len(user_tags) > 0:
                     filtered_docs.append(doc)
             docs_list = filtered_docs
 
@@ -277,7 +310,7 @@ class DocumentService(CommonService):
             suffix_counter[row.suffix] = suffix_counter.get(row.suffix, 0) + 1
             run_status_counter[str(row.run)] = run_status_counter.get(str(row.run), 0) + 1
 
-            # Count tags
+            # Count tags (include all tags for debugging convenience)
             tags = row.tags or []
             for tag in tags:
                 if not tag or not tag.strip():
@@ -306,12 +339,18 @@ class DocumentService(CommonService):
 
         metadata_counter["empty_metadata"] = {"true": empty_metadata_count}
 
-        # Count empty tags and non-empty tags
+        # Count empty tags and non-empty tags (exclude system tags)
         empty_tags_count = 0
         non_empty_tags_count = 0
         for row in rows:
             tags = row.tags or []
-            if not tags or len(tags) == 0:
+            # Filter out system tags for empty/non-empty count
+            user_tags = [tag for tag in tags if not (
+                tag.startswith('dir_') or
+                tag.startswith('fileId_') or
+                tag.startswith('auth_')
+            )]
+            if not user_tags or len(user_tags) == 0:
                 empty_tags_count += 1
             else:
                 non_empty_tags_count += 1
