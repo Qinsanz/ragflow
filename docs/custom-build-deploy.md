@@ -57,6 +57,21 @@ docker build -f Dockerfile -t ragflow:qh \
 ```
 
 > `no_proxy=gitee.com` 避免代理干扰 gitee 的 TLS 连接（graspologic 依赖从 gitee 拉取）。
+
+**备用命令（代理不可用时）**：使用国内镜像源，同时清除历史代理缓存：
+
+```bash
+docker build -f Dockerfile -t ragflow:qh \
+  --build-arg http_proxy="" \
+  --build-arg https_proxy="" \
+  --build-arg HTTP_PROXY="" \
+  --build-arg HTTPS_PROXY="" \
+  --build-arg NEED_MIRROR=1 \
+  .
+```
+
+> 若之前构建时传过代理参数，Podman/Buildah 会将其缓存到构建层，导致代理失效后仍尝试连接。
+> 显式传入空值可覆盖缓存，`NEED_MIRROR=1` 切换到清华镜像源替代代理。
 >
 > 第一次构建较慢（需安装系统依赖、Python 包、编译前端等），后续有 Docker 层缓存会快很多。
 > 只有修改了 `pyproject.toml`/`uv.lock` 或 `web/package.json` 才会重新安装依赖。
@@ -82,11 +97,20 @@ export http_proxy=http://192.168.0.177:10808
 export https_proxy=http://192.168.0.177:10808
 export no_proxy="localhost,127.0.0.1,192.168.0.*,10.0.0.0/8"
 
-# 重新构建
+# 重新构建（有代理时）
 docker build -f Dockerfile -t ragflow:qh \
   --build-arg http_proxy=http://192.168.0.177:10808 \
   --build-arg https_proxy=http://192.168.0.177:10808 \
   --build-arg no_proxy=gitee.com \
+  .
+
+# 重新构建（无代理/代理失效时，使用国内镜像源）
+docker build -f Dockerfile -t ragflow:qh \
+  --build-arg http_proxy="" \
+  --build-arg https_proxy="" \
+  --build-arg HTTP_PROXY="" \
+  --build-arg HTTPS_PROXY="" \
+  --build-arg NEED_MIRROR=1 \
   .
 
 # 启动新容器
