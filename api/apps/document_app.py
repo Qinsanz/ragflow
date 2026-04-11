@@ -1143,8 +1143,8 @@ async def bulk_update_tags():
                     "meta_fields": json.dumps(existing_meta)
                 }
 
-                # Upsert the metadata
-                settings.docStoreConn.upsert([meta_doc], index_name, "")
+                # Upsert the metadata (ES insert uses 'index' which is upsert behavior)
+                settings.docStoreConn.insert([meta_doc], index_name, "")
             except Exception as meta_e:
                 logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 

@@ -364,7 +364,8 @@ class ESConnection(ESConnectionBase):
                         scripts.append(f"ctx._source.{kk}.add(params.pp_{kk});")
                         params[f"pp_{kk}"] = vv.strip()
                 continue
-            if (not isinstance(k, str) or not v) and k != "available_int":
+            # Allow empty list as valid value (e.g. tag_kwd: []), only skip None/False
+            if (not isinstance(k, str) or (v is None or v is False)) and k != "available_int":
                 continue
             if isinstance(v, str):
                 v = re.sub(r"(['\n\r]|\\.)", " ", v)
@@ -382,7 +383,7 @@ class ESConnection(ESConnectionBase):
             index=index_name).using(
             self.es).query(bool_query)
         ubq = ubq.script(source="".join(scripts), params=params)
-        ubq = ubq.params(refresh=True)
+        ubq = ubq.params(refresh=False)
         ubq = ubq.params(slices=5)
         ubq = ubq.params(conflicts="proceed")
 
@@ -446,7 +447,7 @@ class ESConnection(ESConnectionBase):
                 res = self.es.delete_by_query(
                     index=index_name,
                     body=Search().query(qry).to_dict(),
-                    refresh=True)
+                    refresh=False)
                 return res["deleted"]
             except ConnectionTimeout:
                 self.logger.exception("ES request timeout")
