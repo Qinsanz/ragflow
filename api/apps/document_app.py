@@ -1096,14 +1096,14 @@ async def bulk_update_tags():
                 # Replace all tags
                 new_tags = list(tags)
             else:
-                # Add/remove mode
+                # Add/remove mode: remove first, then add (order matters for catalog tag replacement)
                 new_tags = list(current_tags)
+                if remove_tags:
+                    new_tags = [t for t in new_tags if t not in remove_tags]
                 if add_tags:
                     for tag in add_tags:
                         if tag not in new_tags:
                             new_tags.append(tag)
-                if remove_tags:
-                    new_tags = [t for t in new_tags if t not in remove_tags]
 
             # Update MySQL tags
             DocumentService.update_by_id(doc_id, {"tags": new_tags})
