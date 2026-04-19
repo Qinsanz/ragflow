@@ -78,9 +78,38 @@ class MilvusConnection:
             # Disable on connection failure
             self.enabled = False
 
-    def _get_collection_name(self, tenant_id: str) -> str:
-        """Get Milvus collection name for a tenant, follows same pattern as ES index"""
-        return f"ragflow_{tenant_id}"
+    def _get_collection_name(self, tenant_id: str, vector_dim: int) -> str:
+        """
+        Get Milvus collection name for a (tenant, dim) pair.
+        Each embedding dimension gets its own collection so one tenant can mix
+        multiple embedding models (e.g. q_1024_vec and q_768_vec from different KBs).
+        """
+        return f"ragflow_{tenant_id}_d{vector_dim}"
+
+    def _list_tenant_collections(self, tenant_id: str) -> List[str]:
+        """
+        List all Milvus collections belonging to this tenant.
+        Matches new-style `ragflow_{tenant}_d{dim}` and legacy `ragflow_{tenant}`
+        so delete/drop operations cover data written before the dim-per-collection change.
+        """
+        if not self.enabled:
+            return []
+        prefix = f"ragflow_{tenant_id}"
+        try:
+            all_cols = utility.list_collections(using=self.alias)
+        except Exception as e:
+            logger.error(f"Failed to list collections: {e}", exc_info=True)
+            return []
+        result = []
+        for name in all_cols:
+            if name == prefix:
+                result.append(name)
+                continue
+            suffix = name[len(prefix):] if name.startswith(prefix) else ""
+            # match only `_d<digits>` suffix, not other tenants that share a prefix
+            if suffix.startswith("_d") and suffix[2:].isdigit():
+                result.append(name)
+        return result
 
     @staticmethod
     def _escape_string(value: str) -> str:
@@ -89,25 +118,18 @@ class MilvusConnection:
 
     def ensure_collection(self, tenant_id: str, vector_dim: int) -> Optional[Collection]:
         """
-        Ensure collection exists for a tenant, create if not present
-        :param tenant_id: Tenant ID
-        :param vector_dim: Dimension of the embedding vectors
-        :return: Collection object if successful, None otherwise
+        Ensure collection exists for (tenant, vector_dim), create if not present.
+        One collection per (tenant, dim) — so a tenant can hold chunks from
+        KBs using different embedding models without dim conflict.
         """
         if not self.enabled:
             return None
 
-        collection_name = self._get_collection_name(tenant_id)
+        collection_name = self._get_collection_name(tenant_id, vector_dim)
 
         try:
             if utility.has_collection(collection_name, using=self.alias):
-                collection = Collection(collection_name, using=self.alias)
-                # Check if vector dimension matches
-                for field in collection.schema.fields:
-                    if field.name == "vector" and field.params["dim"] != vector_dim:
-                        logger.error(f"Collection {collection_name} exists but has vector dimension {field.params['dim']}, expected {vector_dim}")
-                        return None
-                return collection
+                return Collection(collection_name, using=self.alias)
 
             # Create collection schema
             fields = [
@@ -118,7 +140,7 @@ class MilvusConnection:
                 FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=vector_dim)
             ]
 
-            schema = CollectionSchema(fields, description=f"Collection for tenant {tenant_id}")
+            schema = CollectionSchema(fields, description=f"Collection for tenant {tenant_id} dim={vector_dim}")
             collection = Collection(name=collection_name, schema=schema, using=self.alias)
 
             # Create indexes
@@ -165,7 +187,7 @@ class MilvusConnection:
             return False
 
         try:
-            # Extract vector dimension from first chunk
+            # Extract vector field from first chunk
             first_chunk = chunks[0]
             vector_field = None
             for key in first_chunk.keys():
@@ -177,7 +199,29 @@ class MilvusConnection:
                 logger.error("No vector field found in chunks")
                 return False
 
-            vector_dim = len(first_chunk[vector_field])
+            # Defensive: filter out chunks missing the chosen vec field or with non-list values
+            valid_chunks = [
+                c for c in chunks
+                if vector_field in c and isinstance(c[vector_field], list) and len(c[vector_field]) > 0
+            ]
+            skipped = len(chunks) - len(valid_chunks)
+            if skipped:
+                logger.warning(
+                    f"insert: skipped {skipped}/{len(chunks)} chunks missing/empty vector field '{vector_field}'"
+                )
+            if not valid_chunks:
+                return False
+
+            vector_dim = len(valid_chunks[0][vector_field])
+
+            # Also filter out dim-mismatched chunks to avoid whole-batch failure
+            dim_matched = [c for c in valid_chunks if len(c[vector_field]) == vector_dim]
+            if len(dim_matched) != len(valid_chunks):
+                logger.warning(
+                    f"insert: skipped {len(valid_chunks) - len(dim_matched)} chunks with dim != {vector_dim}"
+                )
+            if not dim_matched:
+                return False
 
             # Ensure collection exists
             collection = self.ensure_collection(tenant_id, vector_dim)
@@ -191,7 +235,7 @@ class MilvusConnection:
             tag_kwds = []
             vectors = []
 
-            for chunk in chunks:
+            for chunk in dim_matched:
                 chunk_ids.append(chunk["id"])
                 # Handle kb_id which may be a list
                 kb_id = chunk.get("kb_id", "")
@@ -202,157 +246,109 @@ class MilvusConnection:
                 tag_kwds.append(chunk.get("tag_kwd", []))
                 vectors.append(chunk[vector_field])
 
-            # Insert into Milvus
+            # Upsert into Milvus (true idempotency: same chunk_id overwrites,
+            # no duplicates on resync or chunk update)
             data = [chunk_ids, kb_ids, doc_ids, tag_kwds, vectors]
-            collection.insert(data)
+            collection.upsert(data)
 
-            logger.debug(f"Successfully inserted {len(chunks)} chunks into Milvus collection {self._get_collection_name(tenant_id)}")
+            logger.debug(
+                f"Successfully upserted {len(dim_matched)} chunks into Milvus collection "
+                f"{self._get_collection_name(tenant_id, vector_dim)}"
+            )
             return True
 
         except Exception as e:
             logger.error(f"Failed to insert chunks into Milvus: {e}", exc_info=True)
             return False
 
-    def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
+    def _delete_by_expr(self, tenant_id: str, expr: str, op_desc: str) -> int:
         """
-        Delete all chunks belonging to a document
-        :param tenant_id: Tenant ID
-        :param doc_id: Document ID
-        :return: Number of deleted chunks, 0 if failed
+        Run a delete expression across ALL collections belonging to the tenant
+        (different embedding dims live in different collections).
+        Returns the aggregated delete count. Best-effort: per-collection failures
+        are logged but do not abort the others.
         """
-        if not self.enabled:
+        collections = self._list_tenant_collections(tenant_id)
+        if not collections:
+            logger.debug(f"{op_desc}: no tenant collections found, nothing to delete")
             return 0
 
-        # Validate input parameters
+        total_deleted = 0
+        for name in collections:
+            try:
+                collection = Collection(name, using=self.alias)
+                res = collection.delete(expr)
+                n = res.delete_count if hasattr(res, "delete_count") else 0
+                total_deleted += n
+                logger.debug(f"{op_desc}: deleted {n} from {name}")
+            except Exception as e:
+                logger.error(f"{op_desc}: failed on {name}: {e}", exc_info=True)
+        return total_deleted
+
+    def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
+        """Delete all chunks belonging to a document across all tenant collections."""
+        if not self.enabled:
+            return 0
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
             return 0
-
         if not isinstance(doc_id, str) or len(doc_id.strip()) == 0:
             logger.error("Invalid doc_id parameter")
             return 0
 
-        collection_name = self._get_collection_name(tenant_id)
-
-        try:
-            if not utility.has_collection(collection_name, using=self.alias):
-                logger.debug(f"Collection {collection_name} does not exist, no chunks to delete")
-                return 0
-
-            collection = Collection(collection_name, using=self.alias)
-            escaped_doc_id = self._escape_string(doc_id)
-            expr = f'doc_id == "{escaped_doc_id}"'
-            res = collection.delete(expr)
-
-            deleted_count = res.delete_count if hasattr(res, 'delete_count') else 0
-            logger.debug(f"Deleted {deleted_count} chunks from document {doc_id} in Milvus")
-            return deleted_count
-
-        except Exception as e:
-            logger.error(f"Failed to delete document {doc_id} from Milvus: {e}", exc_info=True)
-            return 0
+        expr = f'doc_id == "{self._escape_string(doc_id)}"'
+        return self._delete_by_expr(tenant_id, expr, f"delete_by_doc_id(doc_id={doc_id})")
 
     def delete_by_chunk_ids(self, tenant_id: str, chunk_ids: List[str]) -> int:
-        """
-        Delete specific chunks by their IDs
-        :param tenant_id: Tenant ID
-        :param chunk_ids: List of chunk IDs to delete
-        :return: Number of deleted chunks, 0 if failed
-        """
+        """Delete chunks by IDs across all tenant collections."""
         if not self.enabled or not chunk_ids:
             return 0
-
-        # Validate input parameters
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
             return 0
-
         if not isinstance(chunk_ids, list) or len(chunk_ids) == 0:
             logger.error("Invalid chunk_ids parameter")
             return 0
 
-        collection_name = self._get_collection_name(tenant_id)
-
-        try:
-            if not utility.has_collection(collection_name, using=self.alias):
-                logger.debug(f"Collection {collection_name} does not exist, no chunks to delete")
-                return 0
-
-            collection = Collection(collection_name, using=self.alias)
-
-            # Format chunk IDs for Milvus query
-            formatted_ids = ', '.join([f'"{self._escape_string(cid)}"' for cid in chunk_ids])
-            expr = f'chunk_id in [{formatted_ids}]'
-
-            res = collection.delete(expr)
-
-            deleted_count = res.delete_count if hasattr(res, 'delete_count') else 0
-            logger.debug(f"Deleted {deleted_count} chunks from Milvus")
-            return deleted_count
-
-        except Exception as e:
-            logger.error(f"Failed to delete chunks from Milvus: {e}", exc_info=True)
-            return 0
+        formatted_ids = ', '.join([f'"{self._escape_string(cid)}"' for cid in chunk_ids])
+        expr = f'chunk_id in [{formatted_ids}]'
+        return self._delete_by_expr(tenant_id, expr, f"delete_by_chunk_ids(n={len(chunk_ids)})")
 
     def delete_by_kb_id(self, tenant_id: str, kb_id: str) -> int:
-        """
-        Delete all chunks belonging to a knowledge base
-        :param tenant_id: Tenant ID
-        :param kb_id: Knowledge base ID
-        :return: Number of deleted chunks, 0 if failed
-        """
+        """Delete all chunks belonging to a knowledge base across all tenant collections."""
         if not self.enabled:
             return 0
-
-        # Validate input parameters
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
             return 0
-
         if not isinstance(kb_id, str) or len(kb_id.strip()) == 0:
             logger.error("Invalid kb_id parameter")
             return 0
 
-        collection_name = self._get_collection_name(tenant_id)
-
-        try:
-            if not utility.has_collection(collection_name, using=self.alias):
-                logger.debug(f"Collection {collection_name} does not exist, no chunks to delete")
-                return 0
-
-            collection = Collection(collection_name, using=self.alias)
-            escaped_kb_id = self._escape_string(kb_id)
-            expr = f'kb_id == "{escaped_kb_id}"'
-            res = collection.delete(expr)
-
-            deleted_count = res.delete_count if hasattr(res, 'delete_count') else 0
-            logger.debug(f"Deleted {deleted_count} chunks from knowledge base {kb_id} in Milvus")
-            return deleted_count
-
-        except Exception as e:
-            logger.error(f"Failed to delete knowledge base {kb_id} from Milvus: {e}", exc_info=True)
-            return 0
+        expr = f'kb_id == "{self._escape_string(kb_id)}"'
+        return self._delete_by_expr(tenant_id, expr, f"delete_by_kb_id(kb_id={kb_id})")
 
     def drop_collection(self, tenant_id: str) -> bool:
         """
-        Drop an entire tenant collection
-        :param tenant_id: Tenant ID
-        :return: True if successful, False otherwise
+        Drop ALL Milvus collections belonging to this tenant (all dims + legacy).
+        :return: True if every matched collection was dropped (or none existed).
         """
         if not self.enabled:
             return False
 
-        collection_name = self._get_collection_name(tenant_id)
-
-        try:
-            if utility.has_collection(collection_name, using=self.alias):
-                utility.drop_collection(collection_name, using=self.alias)
-                logger.info(f"Dropped Milvus collection {collection_name}")
+        collections = self._list_tenant_collections(tenant_id)
+        if not collections:
             return True
 
-        except Exception as e:
-            logger.error(f"Failed to drop Milvus collection {collection_name}: {e}", exc_info=True)
-            return False
+        all_ok = True
+        for name in collections:
+            try:
+                utility.drop_collection(name, using=self.alias)
+                logger.info(f"Dropped Milvus collection {name}")
+            except Exception as e:
+                all_ok = False
+                logger.error(f"Failed to drop Milvus collection {name}: {e}", exc_info=True)
+        return all_ok
 
     def close(self) -> None:
         """Close Milvus connection"""

@@ -79,7 +79,9 @@ docker-compose -f docker-compose-qh-milvus.yml up -d
 - 数据目录直接挂载更大的磁盘即可，服务不需要调整配置
 
 ## Milvus集合设计
-每个租户对应一个Collection，命名规则：`ragflow_{tenant_id}`，和ES索引命名保持一致。
+每个（租户, 向量维度）对应一个 Collection，命名规则：`ragflow_{tenant_id}_d{dim}`（例如 `ragflow_abc_d1024`、`ragflow_abc_d768`）。
+
+> **为什么按维度拆 collection？** Milvus 单个 collection 的向量字段维度在建表时就固定了；如果同一个租户下有多个 KB 使用不同 embedding 模型（不同维度），单 collection 会冲突。按维度拆分后，每种 embedding 走各自的 collection，互不影响。删除/drop 操作会自动遍历该租户的所有 collection（包括历史遗留的 `ragflow_{tenant_id}` 旧名），业务侧无感知。
 
 字段设计：
 | 字段 | 类型 | 说明 |
@@ -88,19 +90,88 @@ docker-compose -f docker-compose-qh-milvus.yml up -d
 | `kb_id` | VARCHAR(64) | 知识库ID |
 | `doc_id` | VARCHAR(64) | 文档ID |
 | `tag_kwd` | ARRAY<VARCHAR>(max_capacity=50, max_length=128) | 权限标签 |
-| `vector` | FLOAT_VECTOR(1024) | embedding向量 |
+| `vector` | FLOAT_VECTOR(dim) | embedding向量，dim 与 collection 名字里的 `_d{dim}` 一致 |
 
 索引设计：
 - `vector`字段：HNSW索引，metric_type=COSINE，M=16，efConstruction=256
-- `kb_id`字段：标量索引，用于过滤查询
+- `kb_id`字段：标量索引（Trie），用于按知识库过滤
+
+## Java检索接入指南
+> 本节供 Java 检索服务接入方参考。schema 内部完全没变，只是 collection 命名规则调整了。
+
+### 1. Collection 命名
+旧：`ragflow_{tenant_id}`
+新：**`ragflow_{tenant_id}_d{dim}`**，其中 `dim` 是 query 向量的维度（= 业务方 embedding 模型输出维度）。
+
+生产配置目前**每个租户只用一个 embedding 模型**，所以每个租户对应**一个** collection，例如 1024 维模型下：
+```
+ragflow_418fca4226d111f199395fb59491fc26_d1024
+```
+
+未来若某租户有多个 KB 使用不同 embedding 模型，会自动产生 `_d1024`、`_d768`…多个 collection，检索侧用 query 向量自己的维度拼名字即可，不会搞错。
+
+### 2. Java 拼 collection 名（核心改动）
+```java
+// queryVector 是 Java 侧对用户 query 做 embedding 得到的 float[]
+String collectionName = "ragflow_" + tenantId + "_d" + queryVector.length;
+```
+dim 固定时也可以从配置读：
+```java
+@Value("${milvus.embedding-dim:1024}")
+private int embeddingDim;
+
+String collectionName = "ragflow_" + tenantId + "_d" + embeddingDim;
+```
+
+### 3. 字段与类型（完全未变）
+| 字段 | Milvus 类型 | Java 侧类型 | 说明 |
+|------|------|------|------|
+| `chunk_id` | VARCHAR(64), Primary | `String` | 主键，等于 ES 文档的 `_id` |
+| `kb_id` | VARCHAR(64) | `String` | 知识库 ID，有 Trie 索引，用于过滤 |
+| `doc_id` | VARCHAR(64) | `String` | 文档 ID |
+| `tag_kwd` | ARRAY\<VARCHAR\> | `List<String>` | 权限标签 |
+| `vector` | FLOAT_VECTOR(dim) | `List<Float>` / `float[]` | embedding 向量 |
+
+### 4. 检索代码示例（milvus-sdk-java v2.x）
+```java
+import io.milvus.v2.client.MilvusClientV2;
+import io.milvus.v2.service.vector.request.SearchReq;
+import io.milvus.v2.service.vector.request.data.FloatVec;
+import io.milvus.v2.service.vector.response.SearchResp;
+
+String collectionName = "ragflow_" + tenantId + "_d" + queryVector.length;
+
+SearchReq req = SearchReq.builder()
+    .collectionName(collectionName)
+    .data(Collections.singletonList(new FloatVec(queryVector)))
+    .topK(topK)
+    // 按知识库过滤（可选，如需跨 kb 检索则去掉 filter）
+    .filter("kb_id in [\"" + String.join("\",\"", kbIds) + "\"]")
+    .outputFields(Arrays.asList("chunk_id", "kb_id", "doc_id", "tag_kwd"))
+    .searchParams(Map.of("metric_type", "COSINE", "params", Map.of("ef", 64)))
+    .build();
+
+SearchResp resp = client.search(req);
+// resp.getSearchResults() 里每条 hit 包含 chunk_id + score，拿 chunk_id 回 ES 取正文
+```
+
+### 5. 度量与得分语义
+- 度量：`COSINE`（越大越相似，范围 [-1, 1]）
+- 索引：`HNSW`（`M=16`，`efConstruction=256`），查询时可传 `ef` 调精度/速度（推荐 32~128）
+
+### 6. 注意事项
+- **只拿 chunk_id 回 ES 取正文**：Milvus 里只存检索必需字段，正文/切片内容仍在 ES，符合"ES 主存 + Milvus 向量索引"的职责分工。
+- **Collection 不存在要容忍**：如果租户从未写入过任何向量（Milvus 尚未建表），`search` 会报错。检索侧建议先 `hasCollection` 判断，没有就降级到 ES 向量查询。
+- **多 dim 场景**：同一租户若存在多个 dim collection，**按 query 向量维度选一个** 就行，不需要合并多个 collection 的结果——因为查询向量只能用同维度模型生成。
 
 ## 功能特性
 1. **双写机制**：写入ES成功后异步写入Milvus，Milvus写入失败不影响主流程
-2. **自动建表**：首次写入时自动创建对应租户的Collection，索引采用HNSW+余弦相似度
-3. **动态维度**：支持不同维度的向量，自动适配embedding模型
-4. **删除同步**：文档、chunk、知识库删除时自动同步删除Milvus中的对应数据
-5. **错误隔离**：Milvus操作失败仅打印警告日志，完全不影响主业务流程
-6. **配置开关**：可通过环境变量随时启用/禁用Milvus双写功能，无需修改代码
+2. **自动建表**：首次写入某 dim 时自动创建对应 `ragflow_{tenant}_d{dim}` Collection，索引采用HNSW+余弦相似度
+3. **多维度共存**：同一租户下多个 KB 使用不同 embedding 模型（不同 dim）互不冲突，各自一个 collection
+4. **真·幂等**：写入用 `upsert`，同 `chunk_id` 重复写入自动覆盖，不会产生重复行；存量同步可安全重跑
+5. **删除同步**：文档、chunk、知识库删除时自动遍历该租户的所有 dim collection 一并删除
+6. **错误隔离**：Milvus操作失败仅打印警告日志，完全不影响主业务流程
+7. **配置开关**：可通过环境变量随时启用/禁用Milvus双写功能，无需修改代码
 
 ## 覆盖的业务场景
 所有增删改操作都已同步到Milvus：
@@ -144,8 +215,8 @@ docker-compose -f docker-compose-qh-milvus.yml up -d
 ### 注意事项
 1. Milvus是增强功能，不是必须组件，即使Milvus服务不可用也不影响原有功能
 2. 数据一致性为最终一致性，不保证强一致，双写失败会有warning日志
-3. 目前不支持存量数据的批量同步，只支持新上传的文档双写
-4. 向量维度由embedding模型决定，同一租户下建议使用相同维度的embedding模型
+3. 存量数据支持批量同步工具，详见下方「存量数据同步功能」章节
+4. 同租户下不同 embedding 维度会自动走不同 collection（`_d{dim}` 后缀），Java 检索侧拼名字时用 query 向量自己的维度即可
 5. 升级或重启Milvus服务不需要停止RAGFlow，双写逻辑会自动容错
 
 ## 存量数据同步功能
@@ -207,9 +278,23 @@ result = sync_chunks_to_milvus(tenant_id="tenant1", doc_ids=["doc1", "doc2"])
 
 ### 故障重建场景操作步骤
 当Milvus数据损坏、存储空间满清理后重建、切换embedding模型调整向量维度时：
-1. 清空Milvus对应租户的Collection（或直接删除Collection，同步时会自动按新维度重建）
-2. 执行对应范围的同步命令（全租户或指定知识库）
+1. 清空该租户的所有 Milvus Collection（可通过 `settings.milvusConn.drop_collection(tenant_id)`，会遍历该 tenant 下所有 `_d{dim}` 和 legacy 旧名 collection 一并 drop）
+2. 执行对应范围的同步命令（全租户或指定知识库），首次写入时会自动按 embedding 维度建表
 3. 同步完成后即可自动恢复双写能力，不需要重启任何服务
+
+### 快速 drop 一次性清理命令（救急用）
+```python
+# 在已配置 MILVUS_HOST/MILVUS_PORT 的环境（或同网络的开发机）执行
+python -c "
+from pymilvus import connections, utility
+connections.connect('default', host='192.168.0.234', port='29530')
+tenant_id = '<你的租户ID>'
+for name in utility.list_collections():
+    if name == f'ragflow_{tenant_id}' or name.startswith(f'ragflow_{tenant_id}_d'):
+        utility.drop_collection(name)
+        print('dropped', name)
+"
+```
 
 ## 故障处理
 ### Milvus服务不可用

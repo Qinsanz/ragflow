@@ -17,6 +17,7 @@
 import logging
 import sys
 import time
+from collections import defaultdict
 from typing import List, Optional
 from common import settings
 from rag.nlp import search
@@ -150,19 +151,44 @@ def sync_chunks_to_milvus(
                      f"doc_id={sample['doc_id']}, vec_fields={vec_info}")
 
             # ── 写入 Milvus ───────────────────────────────────
-            try:
-                if chunk_batch:
-                    settings.milvusConn.insert(tenant_id, chunk_batch)
-                    success += len(chunk_batch)
-                    total += len(chunk_batch)
-                    _log(f"[MILVUS] Batch #{batch_num}: inserted {len(chunk_batch)} chunks | "
-                         f"progress={total}/{total_hits} ({100*total//total_hits}%) | "
-                         f"success={success}, failed={failed}")
-            except Exception as e:
-                failed += len(chunk_batch)
-                total += len(chunk_batch)
-                _log(f"[MILVUS] Batch #{batch_num}: FAILED to insert {len(chunk_batch)} chunks | "
-                     f"error={e}", "ERROR")
+            # 按向量字段分组（不同维度/不同 embedding 模型的 chunk 要分别插入）
+            # 没有向量的 chunk 直接计为 failed，不能算 success
+            groups = defaultdict(list)
+            no_vec = 0
+            for c in chunk_batch:
+                vf = next((k for k in c if k.startswith("q_") and k.endswith("_vec")), None)
+                if vf and isinstance(c[vf], list) and c[vf]:
+                    groups[vf].append(c)
+                else:
+                    no_vec += 1
+
+            batch_success = 0
+            batch_failed = no_vec
+
+            for vf, group in groups.items():
+                try:
+                    ok = settings.milvusConn.insert(tenant_id, group)
+                    if ok:
+                        batch_success += len(group)
+                    else:
+                        batch_failed += len(group)
+                        _log(f"[MILVUS] Batch #{batch_num} group '{vf}' ({len(group)} chunks): "
+                             f"insert() returned False, see milvus_conn logs", "ERROR")
+                except Exception as e:
+                    batch_failed += len(group)
+                    _log(f"[MILVUS] Batch #{batch_num} group '{vf}' ({len(group)} chunks): "
+                         f"exception: {e}", "ERROR")
+
+            success += batch_success
+            failed += batch_failed
+            total += batch_success + batch_failed
+
+            pct = (100 * total // total_hits) if total_hits else 100
+            level = "ERROR" if batch_failed else "INFO"
+            _log(f"[MILVUS] Batch #{batch_num}: success={batch_success}, failed={batch_failed}"
+                 f"{f' (no_vec={no_vec})' if no_vec else ''} | "
+                 f"progress={total}/{total_hits} ({pct}%) | "
+                 f"cum success={success}, failed={failed}", level)
 
             if delay > 0 and len(batch) == batch_size:
                 time.sleep(delay)
