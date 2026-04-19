@@ -60,20 +60,28 @@ def sync_chunks_to_milvus(
         delay: 每批同步后的间隔时间（秒），用于限流，避免影响线上业务
 
     Returns:
-        同步结果统计：{total, success, failed, duration}
+        同步结果统计：{total, success, skipped, skipped_breakdown, failed, duration}
+        - success: 成功写入 Milvus 的 chunk 数
+        - skipped: 按设计不需要向量的 chunk 数（KG 子图元数据、空内容等，非错误）
+        - skipped_breakdown: {"kg": x, "empty": y, "other": z}
+        - failed: Milvus 写入真失败数（异常或返回 False）
     """
     # ── 前置检查 ──────────────────────────────────────────────
+    _empty_result = {"total": 0, "success": 0, "skipped": 0,
+                     "skipped_breakdown": {"kg": 0, "empty": 0, "other": 0},
+                     "failed": 0, "duration": 0}
+
     if not settings.milvusConn or not settings.milvusConn.enabled:
         _log("Milvus is not enabled (milvusConn missing or enabled=False), sync aborted", "ERROR")
         _log("Please check: 1) MILVUS_ENABLED=true environment variable is set 2) pymilvus>=2.4.0 is installed 3) Milvus server is accessible", "ERROR")
-        return {"total": 0, "success": 0, "failed": 0, "duration": 0}
+        return dict(_empty_result)
 
     _log(f"[CHECK] Milvus connection: OK (enabled={settings.milvusConn.enabled})")
 
     if not hasattr(settings.docStoreConn, "es"):
         _log("milvus_sync only supports DOC_ENGINE=elasticsearch. "
              f"Current docStoreConn type={type(settings.docStoreConn).__name__}, sync aborted", "ERROR")
-        return {"total": 0, "success": 0, "failed": 0, "duration": 0}
+        return dict(_empty_result)
 
     _log(f"[CHECK] DocStore connection: OK (type={type(settings.docStoreConn).__name__})")
 
@@ -81,6 +89,9 @@ def sync_chunks_to_milvus(
     total = 0
     success = 0
     failed = 0
+    skipped_kg = 0
+    skipped_empty = 0
+    skipped_other = 0
 
     # ── ES 索引检查 ───────────────────────────────────────────
     es_index = search.index_name(tenant_id)
@@ -99,7 +110,8 @@ def sync_chunks_to_milvus(
 
     es_query = {
         "query": {"bool": {"filter": query_filters}} if query_filters else {"match_all": {}},
-        "_source": ["kb_id", "doc_id", "tag_kwd", "q_*_vec"]
+        "_source": ["kb_id", "doc_id", "tag_kwd", "knowledge_graph_kwd",
+                    "content_with_weight", "q_*_vec"]
     }
 
     _log(f"[SYNC] Start: tenant_id={tenant_id}, kb_ids={kb_ids}, doc_ids={doc_ids}, batch_size={batch_size}, delay={delay}s")
@@ -121,7 +133,9 @@ def sync_chunks_to_milvus(
         if total_hits == 0:
             _log(f"[ES] No chunks to sync for tenant '{tenant_id}', skipping", "WARNING")
             settings.docStoreConn.es.clear_scroll(scroll_id=scroll_id)
-            return {"total": 0, "success": 0, "failed": 0, "duration": round(time.time() - start_time, 2)}
+            r = dict(_empty_result)
+            r["duration"] = round(time.time() - start_time, 2)
+            return r
 
         batch_num = 0
         while scroll["hits"]["hits"]:
@@ -136,6 +150,9 @@ def sync_chunks_to_milvus(
                     "kb_id": source.get("kb_id", ""),
                     "doc_id": source.get("doc_id", ""),
                     "tag_kwd": source.get("tag_kwd", []),
+                    # 仅用于分类统计，不落 Milvus
+                    "_kg_kwd": source.get("knowledge_graph_kwd", ""),
+                    "_content_len": len(source.get("content_with_weight", "") or ""),
                 }
                 vec_fields = [k for k in source if k.startswith("q_") and k.endswith("_vec")]
                 for k in vec_fields:
@@ -152,18 +169,32 @@ def sync_chunks_to_milvus(
 
             # ── 写入 Milvus ───────────────────────────────────
             # 按向量字段分组（不同维度/不同 embedding 模型的 chunk 要分别插入）
-            # 没有向量的 chunk 直接计为 failed，不能算 success
+            # 没有向量的 chunk 按设计归类为 skipped（非 failed）：
+            #   - kg: knowledge_graph_kwd 非空 → GraphRAG 子图元数据，内容是 JSON 图结构，本就无需向量
+            #   - empty: content 为空 → 例如 xlsx 空表头，内容本就为空
+            #   - other: 其他异常缺失（少见，保留排查用）
             groups = defaultdict(list)
-            no_vec = 0
+            batch_skipped_kg = 0
+            batch_skipped_empty = 0
+            batch_skipped_other = 0
             for c in chunk_batch:
                 vf = next((k for k in c if k.startswith("q_") and k.endswith("_vec")), None)
-                if vf and isinstance(c[vf], list) and c[vf]:
+                has_vec = vf and isinstance(c[vf], list) and c[vf]
+                # 清掉统计用字段，避免污染 Milvus 写入
+                kg_kwd = c.pop("_kg_kwd", "")
+                content_len = c.pop("_content_len", 0)
+                if has_vec:
                     groups[vf].append(c)
+                elif kg_kwd:
+                    batch_skipped_kg += 1
+                elif content_len == 0:
+                    batch_skipped_empty += 1
                 else:
-                    no_vec += 1
+                    batch_skipped_other += 1
 
+            batch_skipped = batch_skipped_kg + batch_skipped_empty + batch_skipped_other
             batch_success = 0
-            batch_failed = no_vec
+            batch_failed = 0
 
             for vf, group in groups.items():
                 try:
@@ -181,14 +212,26 @@ def sync_chunks_to_milvus(
 
             success += batch_success
             failed += batch_failed
-            total += batch_success + batch_failed
+            skipped_kg += batch_skipped_kg
+            skipped_empty += batch_skipped_empty
+            skipped_other += batch_skipped_other
+            total += batch_success + batch_failed + batch_skipped
 
             pct = (100 * total // total_hits) if total_hits else 100
             level = "ERROR" if batch_failed else "INFO"
+            skip_parts = []
+            if batch_skipped_kg:
+                skip_parts.append(f"kg={batch_skipped_kg}")
+            if batch_skipped_empty:
+                skip_parts.append(f"empty={batch_skipped_empty}")
+            if batch_skipped_other:
+                skip_parts.append(f"other={batch_skipped_other}")
+            skip_str = f" skipped={batch_skipped} ({', '.join(skip_parts)})" if batch_skipped else ""
             _log(f"[MILVUS] Batch #{batch_num}: success={batch_success}, failed={batch_failed}"
-                 f"{f' (no_vec={no_vec})' if no_vec else ''} | "
+                 f"{skip_str} | "
                  f"progress={total}/{total_hits} ({pct}%) | "
-                 f"cum success={success}, failed={failed}", level)
+                 f"cum success={success}, failed={failed}, "
+                 f"skipped={skipped_kg + skipped_empty + skipped_other}", level)
 
             if delay > 0 and len(batch) == batch_size:
                 time.sleep(delay)
@@ -213,11 +256,20 @@ def sync_chunks_to_milvus(
         logger.error("Sync failed", exc_info=True)
 
     duration = round(time.time() - start_time, 2)
-    _log(f"[DONE] tenant={tenant_id} | total={total}, success={success}, failed={failed}, duration={duration}s")
+    skipped = skipped_kg + skipped_empty + skipped_other
+    skip_detail = f" (kg={skipped_kg}, empty={skipped_empty}, other={skipped_other})" if skipped else ""
+    _log(f"[DONE] tenant={tenant_id} | total={total}, success={success}, "
+         f"skipped={skipped}{skip_detail}, failed={failed}, duration={duration}s")
 
     return {
         "total": total,
         "success": success,
+        "skipped": skipped,
+        "skipped_breakdown": {
+            "kg": skipped_kg,
+            "empty": skipped_empty,
+            "other": skipped_other,
+        },
         "failed": failed,
         "duration": duration
     }
@@ -282,6 +334,7 @@ if __name__ == "__main__":
     _log(f"[PLAN] Will sync {len(tenant_ids)} tenant(s), batch_size={args.batch_size}, delay={args.delay}s")
 
     total_all = success_all = failed_all = 0
+    skipped_all = skipped_kg_all = skipped_empty_all = skipped_other_all = 0
     for i, tid in enumerate(tenant_ids, 1):
         _log(f"\n{'='*40}")
         _log(f"[TENANT {i}/{len(tenant_ids)}] {tid}")
@@ -296,6 +349,11 @@ if __name__ == "__main__":
         total_all += result["total"]
         success_all += result["success"]
         failed_all += result["failed"]
+        skipped_all += result.get("skipped", 0)
+        br = result.get("skipped_breakdown") or {}
+        skipped_kg_all += br.get("kg", 0)
+        skipped_empty_all += br.get("empty", 0)
+        skipped_other_all += br.get("other", 0)
 
     _log(f"\n{'='*60}")
     _log("OVERALL SYNC RESULT")
@@ -303,6 +361,8 @@ if __name__ == "__main__":
     _log(f"Tenants synced : {len(tenant_ids)}")
     _log(f"Total chunks   : {total_all}")
     _log(f"Success        : {success_all}")
+    _log(f"Skipped        : {skipped_all} (kg={skipped_kg_all}, "
+         f"empty={skipped_empty_all}, other={skipped_other_all})")
     _log(f"Failed         : {failed_all}")
     _log(f"{'='*60}")
 

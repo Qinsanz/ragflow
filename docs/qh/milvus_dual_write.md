@@ -268,7 +268,21 @@ result = sync_chunks_to_milvus(tenant_id="tenant1", kb_ids=["kb1", "kb2"])
 result = sync_chunks_to_milvus(tenant_id="tenant1", doc_ids=["doc1", "doc2"])
 
 # 返回结果格式
-# {"total": 10000, "success": 9998, "failed": 2, "duration": 123.45}
+# {
+#   "total": 12307,
+#   "success": 11891,
+#   "skipped": 416,
+#   "skipped_breakdown": {"kg": 411, "empty": 5, "other": 0},
+#   "failed": 0,
+#   "duration": 123.45
+# }
+# 说明:
+#   success  - 成功写入 Milvus
+#   skipped  - 按设计不需要向量，非错误:
+#              kg    = GraphRAG 子图元数据 (knowledge_graph_kwd 非空，内容是 JSON 图)
+#              empty = chunk 内容为空 (例如 xlsx 空表头)
+#              other = 其他缺失向量的异常，少见，用于排查
+#   failed   - Milvus 写入真失败 (异常 / insert 返回 False)
 ```
 
 ### 性能说明
@@ -322,3 +336,93 @@ docker logs -f --tail 50 ragflow-milvus   # 确认不再出现 Access Key 报错
 1. 重新触发对应文档的解析任务，会全量重写对应文档的向量数据
 2. 或使用存量同步工具重新同步对应范围的数据
 3. 或通过SDK的`delete_by_doc_id`接口删除对应文档的Milvus数据后重新同步
+
+## 双写一致性自检 API
+### 接口：`GET /milvus/verify`
+对比同一 `doc_id` 在 ES 和 Milvus 两侧的 chunk 数据，一次性输出「条数对不对、ID 对不对、同一条向量对不对」。排查双写问题必用。
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| `doc_id` | 是 | 要核对的文档 ID |
+| `tenant_id` | 否 | 默认当前登录用户的 tenant |
+| `include_full_vector` | 否 | 默认 `false`，设为 `true` 会返回完整向量（1024 维数据量大，仅调试用） |
+
+### 请求示例
+```bash
+curl -H "Authorization: <token>" \
+  "http://<ragflow-host>/v1/milvus/verify?doc_id=<DOC_ID>"
+```
+
+### 响应字段（关键部分）
+```jsonc
+{
+  "code": 0,
+  "data": {
+    "tenant_id": "418fca...",
+    "doc_id": "xxxxx",
+    "es": {
+      "index": "ragflow_418fca...",
+      "total": 42,            // ES 中该 doc 的 chunk 总数
+      "with_vec": 40,         // 有向量的
+      "no_vec": 2,            // 无向量的（设计如此）
+      "no_vec_breakdown": {"kg": 2, "empty": 0, "other": 0},
+      "vec_fields": ["q_1024_vec"],
+      "vec_dims": {"q_1024_vec": 40},
+      "sample": {
+        "id": "chunk_xxx",
+        "content_preview": "文本前 200 字...",
+        "vec_dim": 1024,
+        "vec_norm": 1.0,      // COSINE 场景下接近 1 正常
+        "vec_non_zero": 1023,
+        "vec_preview": [0.0123, -0.0451, ...]   // 前 8 维
+      }
+    },
+    "milvus": {
+      "enabled": true,
+      "collections_found": ["ragflow_418fca..._d1024"],
+      "per_collection": {"ragflow_418fca..._d1024": {"count": 40, "ids_sample": [...]}},
+      "total": 40,
+      "sample": {
+        "chunk_id": "chunk_xxx",
+        "vec_dim": 1024,
+        "vec_norm": 1.0,
+        "vec_preview": [0.0123, -0.0451, ...]   // 和 ES 的 preview 一致即正确
+      }
+    },
+    "diff": {
+      "status": "OK",                 // OK / MISSING_IN_MILVUS / ORPHAN_IN_MILVUS / MIXED / ES_ONLY / MILVUS_ONLY / EMPTY
+      "es_total": 42,
+      "es_expected_in_milvus": 40,    // 扣掉 KG/空内容后，期望 Milvus 里的条数
+      "milvus_total": 40,
+      "matched": 40,
+      "es_only_count": 0,
+      "milvus_only_count": 0,
+      "es_only_ids_sample": [],       // 只在 ES 不在 Milvus 的 chunk（双写漏掉）
+      "milvus_only_ids_sample": [],   // 只在 Milvus 不在 ES 的 chunk（可能是孤儿数据）
+      "vector_sample": {
+        "same_id_checked": "chunk_xxx",
+        "es_vec_preview": [0.0123, ...],
+        "milvus_vec_preview": [0.0123, ...],
+        "preview_equal": true,
+        "norm_diff": 0.0
+      }
+    }
+  }
+}
+```
+
+### status 含义
+| status | 说明 | 怎么修 |
+|--------|------|--------|
+| `OK` | Milvus 条数 = ES 期望条数且 ID 全匹配 | 无需处理 |
+| `MISSING_IN_MILVUS` | ES 有而 Milvus 没有 | 重跑文档解析，或调 `/milvus/sync` 指定 doc_ids |
+| `ORPHAN_IN_MILVUS` | Milvus 多出 ES 没有的 chunk | 调 `delete_by_doc_id` 清掉再 sync |
+| `MIXED` | 两边互相有独占 | 建议 drop collection 后全量 sync |
+| `ES_ONLY` | Milvus 完全没这个 doc | 检查 `MILVUS_ENABLED` 是否生效，或没触发解析 |
+| `EMPTY` | 两边都没有 | doc_id 填错或文档没解析 |
+
+### 排查常用点
+- `es.with_vec == 0` 而 `es.total > 0`：该文档在 ES 里根本没生成向量 → 去检查 KB 是否配置了 embedding 模型
+- `vector_sample.preview_equal == false`：同一 chunk 两侧向量不一致 → 很可能解析后 ES 被重写过，但 Milvus 没跟上（双写失败被容错吞掉），重跑一次解析或 sync 即可
+- `milvus.collections_found == []`：Milvus 里连 collection 都没建 → 该 tenant 还从没走过双写写入
+
