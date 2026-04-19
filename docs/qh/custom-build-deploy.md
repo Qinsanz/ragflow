@@ -122,10 +122,18 @@ unset http_proxy https_proxy no_proxy
 
 ## 开发环境环境变量配置
 
+### 前置依赖安装
+开发环境需要先安装Milvus依赖：
+```bash
+pip install pymilvus>=2.4.0 -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+```
+> 生产环境构建镜像时会自动安装该依赖，无需手动处理。
+
+### 环境变量配置
 在 IntelliJ IDEA 中启动项目时，需配置以下环境变量（Run/Debug Configurations → Environment variables）：
 
 ```
-PYTHONUNBUFFERED=1;DOC_BULK_SIZE=4;DOC_ENGINE=elasticsearch;ELASTIC_PASSWORD=infini_rag_flow;EMBEDDING_BATCH_SIZE=16;ES_HOST=192.168.0.234;ES_PORT=29200;LOG_LEVEL=DEBUG;MINIO_CONSOLE_PORT=29001;MINIO_HOST=192.168.0.234;MINIO_PASSWORD=infini_rag_flow;MINIO_PORT=29000;MINIO_USER=rag_flow;MYSQL_DBNAME=rag_flow;MYSQL_HOST=192.168.0.234;MYSQL_PASSWORD=infini_rag_flow;MYSQL_PORT=29306;MYSQL_USER=root;NLTK_DATA=D:\ragflow\nltk_data;PYTHONPATH=D:\ragflow;RAGFLOW_CRYPTO_ENABLED=false;REDIS_HOST=192.168.0.234;REDIS_PASSWORD=infini_rag_flow;REDIS_PORT=26379;REGISTER_ENABLED=1;SANDBOX_ENABLED=0;SVR_HTTP_PORT=9380;SVR_WEB_HTTP_PORT=29080;TEI_HOST=192.168.0.234;TEI_PORT=26380;TZ=America/Chicago
+PYTHONUNBUFFERED=1;DOC_BULK_SIZE=4;DOC_ENGINE=elasticsearch;ELASTIC_PASSWORD=infini_rag_flow;EMBEDDING_BATCH_SIZE=16;ES_HOST=192.168.0.234;ES_PORT=29200;LOG_LEVEL=DEBUG;MINIO_CONSOLE_PORT=29001;MINIO_HOST=192.168.0.234;MINIO_PASSWORD=infini_rag_flow;MINIO_PORT=29000;MINIO_USER=rag_flow;MILVUS_ENABLED=true;MILVUS_HOST=192.168.0.234;MILVUS_PORT=29530;MYSQL_DBNAME=rag_flow;MYSQL_HOST=192.168.0.234;MYSQL_PASSWORD=infini_rag_flow;MYSQL_PORT=29306;MYSQL_USER=root;NLTK_DATA=D:\ragflow\nltk_data;PYTHONPATH=D:\ragflow;RAGFLOW_CRYPTO_ENABLED=false;REDIS_HOST=192.168.0.234;REDIS_PASSWORD=infini_rag_flow;REDIS_PORT=26379;REGISTER_ENABLED=1;SANDBOX_ENABLED=0;SVR_HTTP_PORT=9380;SVR_WEB_HTTP_PORT=29080;TEI_HOST=192.168.0.234;TEI_PORT=26380;TZ=America/Chicago
 ```
 
 各变量说明：
@@ -145,6 +153,9 @@ PYTHONUNBUFFERED=1;DOC_BULK_SIZE=4;DOC_ENGINE=elasticsearch;ELASTIC_PASSWORD=inf
 | `MINIO_CONSOLE_PORT` | `29001` | MinIO 控制台端口 |
 | `MINIO_USER` | `rag_flow` | MinIO 用户名 |
 | `MINIO_PASSWORD` | `infini_rag_flow` | MinIO 密码 |
+| `MILVUS_ENABLED` | `true` | 是否启用 Milvus 双写 |
+| `MILVUS_HOST` | `192.168.0.234` | Milvus 地址 |
+| `MILVUS_PORT` | `29530` | Milvus 端口 |
 | `MYSQL_HOST` | `192.168.0.234` | MySQL 地址 |
 | `MYSQL_PORT` | `29306` | MySQL 端口 |
 | `MYSQL_USER` | `root` | MySQL 用户名 |
@@ -173,6 +184,16 @@ PYTHONUNBUFFERED=1;DOC_BULK_SIZE=4;DOC_ENGINE=elasticsearch;ELASTIC_PASSWORD=inf
 | 9380    | 39380   | API |
 | 9381    | 39381   | API |
 | 9382    | 39382   | API |
+| 29530   | 29530   | Milvus服务端口 |
+| 29090   | 29090   | Milvus管理控制台端口 |
+
+### 防火墙开放要求
+启用Milvus功能时，需要开放以下端口：
+```bash
+firewall-cmd --add-port=29530/tcp --permanent
+firewall-cmd --add-port=29090/tcp --permanent
+firewall-cmd --reload
+```
 
 ## 数据持久化（挂载目录）
 

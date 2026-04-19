@@ -116,8 +116,16 @@ docker-compose -f docker-compose-qh-milvus.yml up -d
 ## 使用说明
 ### 启用双写功能
 1. 部署Milvus服务（参考部署说明）
-2. 在`.env`中设置`MILVUS_ENABLED=true`
-3. 重启RAGFlow服务即可自动开启双写
+2. 安装pymilvus依赖：
+   ```bash
+   # 开发环境
+   pip install pymilvus>=2.4.0
+   
+   # 国内网络环境使用镜像源
+   pip install pymilvus>=2.4.0 -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+   ```
+3. 在`.env`中设置`MILVUS_ENABLED=true`
+4. 重启RAGFlow服务即可自动开启双写
 
 ### 验证方法
 1. 上传一个测试文档
@@ -152,6 +160,11 @@ docker-compose -f docker-compose-qh-milvus.yml up -d
 - ✅ **零冲突保证**：同步过程中文档修改会被双写逻辑自动写入最新版本到Milvus，同步任务读ES也是读最新数据，最终自动一致，不需要加锁或者暂停业务
 
 ### 使用方法
+#### 前置条件：已安装pymilvus依赖
+```bash
+pip install pymilvus>=2.4.0 -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+```
+
 #### 1. 命令行执行（推荐服务器操作）
 ```bash
 # 进入RAGFlow根目录
@@ -201,6 +214,23 @@ result = sync_chunks_to_milvus(tenant_id="tenant1", doc_ids=["doc1", "doc2"])
 ## 故障处理
 ### Milvus服务不可用
 双写逻辑会自动跳过Milvus写入，仅打印warning日志，主业务完全不受影响，Milvus恢复后自动恢复双写。
+
+### 连接MinIO失败/密钥无效
+**现象：** Milvus启动日志反复出现 `The Access Key Id you provided does not exist in our records`，容器不断重启（`RestartCount` 持续增加）。
+**原因：** Milvus 2.4+ 读取的环境变量名是 `MINIO_ACCESS_KEY_ID` / `MINIO_SECRET_ACCESS_KEY`。如果 compose 里写成 `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`，Milvus 不识别，会回退到 `milvus.yaml` 内置默认值 `minioadmin/minioadmin`，与 MinIO 实际账号 `rag_flow` 对不上。
+**解决方案：** 确认 `docker/docker-compose-qh-milvus.yml` 中 Milvus 的环境变量名正确：
+```yaml
+environment:
+  - MINIO_ADDRESS=ragflow-milvus-minio:9000
+  - MINIO_ACCESS_KEY_ID=${MINIO_USER:-rag_flow}
+  - MINIO_SECRET_ACCESS_KEY=${MINIO_PASSWORD:-infini_rag_flow}
+```
+修改后重建 Milvus 容器即可（**不要**删除 MinIO 数据目录，除非你确认里面没有业务向量）：
+```bash
+cd docker
+docker compose -f docker-compose-qh-milvus.yml up -d --force-recreate milvus-qh
+docker logs -f --tail 50 ragflow-milvus   # 确认不再出现 Access Key 报错
+```
 
 ### 数据不一致
 如果出现Milvus和ES数据不一致，可通过以下方式修复：

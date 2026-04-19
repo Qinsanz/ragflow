@@ -11,8 +11,8 @@ services:
     environment:
       - ETCD_ENDPOINTS=ragflow-milvus-etcd:2379
       - MINIO_ADDRESS=ragflow-milvus-minio:9000
-      - MINIO_ACCESS_KEY=${MINIO_USER:-rag_flow}
-      - MINIO_SECRET_KEY=${MINIO_PASSWORD:-infini_rag_flow}
+      - MINIO_ACCESS_KEY_ID=${MINIO_USER:-rag_flow}
+      - MINIO_SECRET_ACCESS_KEY=${MINIO_PASSWORD:-infini_rag_flow}
     deploy:
       resources:
         limits:

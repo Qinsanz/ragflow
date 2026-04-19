@@ -41,18 +41,22 @@ class MilvusConnection:
         self.alias = "default"
 
         if self.enabled:
-            logger.info(f"Milvus is enabled, connecting to {self.host}:{self.port}")
+            logger.info(f"Milvus is enabled (MILVUS_ENABLED={self.enabled}), connecting to {self.host}:{self.port}")
             # Import pymilvus dynamically
             try:
                 global connections, Collection, FieldSchema, DataType, CollectionSchema, utility
                 from pymilvus import connections, Collection, FieldSchema, DataType, CollectionSchema, utility
+                logger.info("Successfully imported pymilvus")
                 self.connect()
             except ImportError as e:
                 logger.error(f"Failed to import pymilvus: {e}, Milvus feature will be disabled")
                 logger.error("To enable Milvus support, please install it with: pip install pymilvus>=2.4.0")
                 self.enabled = False
+            except Exception as e:
+                logger.error(f"Unexpected error during Milvus initialization: {e}", exc_info=True)
+                self.enabled = False
         else:
-            logger.info("Milvus is disabled, skipping connection")
+            logger.info("Milvus is disabled (MILVUS_ENABLED=false), skipping connection")
 
     def connect(self) -> None:
         """Connect to Milvus server"""

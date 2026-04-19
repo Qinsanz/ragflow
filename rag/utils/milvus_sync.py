@@ -15,13 +15,28 @@
 #
 
 import logging
+import sys
 import time
 from typing import List, Optional
-from elasticsearch import ElasticsearchException
 from common import settings
 from rag.nlp import search
 
 logger = logging.getLogger(__name__)
+
+# CLI 模式下才额外 print 到 stdout；HTTP/服务场景只走 logger，避免重复日志
+_CLI_MODE = False
+
+
+def _log(msg: str, level: str = "INFO"):
+    if _CLI_MODE:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{ts}] [{level}] {msg}", flush=True)
+    if level == "ERROR":
+        logger.error(msg)
+    elif level == "WARNING":
+        logger.warning(msg)
+    else:
+        logger.info(msg)
 
 
 def sync_chunks_to_milvus(
@@ -46,26 +61,35 @@ def sync_chunks_to_milvus(
     Returns:
         同步结果统计：{total, success, failed, duration}
     """
+    # ── 前置检查 ──────────────────────────────────────────────
     if not settings.milvusConn or not settings.milvusConn.enabled:
-        logger.error("Milvus is not enabled, sync aborted")
+        _log("Milvus is not enabled (milvusConn missing or enabled=False), sync aborted", "ERROR")
+        _log("Please check: 1) MILVUS_ENABLED=true environment variable is set 2) pymilvus>=2.4.0 is installed 3) Milvus server is accessible", "ERROR")
         return {"total": 0, "success": 0, "failed": 0, "duration": 0}
 
+    _log(f"[CHECK] Milvus connection: OK (enabled={settings.milvusConn.enabled})")
+
     if not hasattr(settings.docStoreConn, "es"):
-        logger.error("milvus_sync only supports Elasticsearch as the primary doc store (DOC_ENGINE=elasticsearch). "
-                     "Current doc engine does not have an ES backend, sync aborted.")
+        _log("milvus_sync only supports DOC_ENGINE=elasticsearch. "
+             f"Current docStoreConn type={type(settings.docStoreConn).__name__}, sync aborted", "ERROR")
         return {"total": 0, "success": 0, "failed": 0, "duration": 0}
+
+    _log(f"[CHECK] DocStore connection: OK (type={type(settings.docStoreConn).__name__})")
 
     start_time = time.time()
     total = 0
     success = 0
     failed = 0
 
-    # 构建ES查询条件
+    # ── ES 索引检查 ───────────────────────────────────────────
     es_index = search.index_name(tenant_id)
+    _log(f"[ES] Checking index: {es_index}")
     if not settings.docStoreConn.index_exist(es_index, ""):
-        logger.error(f"ES index {es_index} not exists, sync aborted")
+        _log(f"[ES] Index '{es_index}' does not exist, sync aborted", "ERROR")
         return {"total": 0, "success": 0, "failed": 0, "duration": 0}
+    _log(f"[ES] Index '{es_index}' exists: OK")
 
+    # ── 构建查询 ──────────────────────────────────────────────
     query_filters = []
     if kb_ids:
         query_filters.append({"terms": {"kb_id": kb_ids}})
@@ -74,14 +98,14 @@ def sync_chunks_to_milvus(
 
     es_query = {
         "query": {"bool": {"filter": query_filters}} if query_filters else {"match_all": {}},
-        "_source": ["kb_id", "doc_id", "tag_kwd", "q_*_vec"]  # 只读取需要的字段，减少传输量
+        "_source": ["kb_id", "doc_id", "tag_kwd", "q_*_vec"]
     }
 
-    logger.info(f"Starting sync chunks from ES {es_index} to Milvus, batch_size={batch_size}, delay={delay}s")
-    logger.info(f"Sync filter: tenant_id={tenant_id}, kb_ids={kb_ids}, doc_ids={doc_ids}")
+    _log(f"[SYNC] Start: tenant_id={tenant_id}, kb_ids={kb_ids}, doc_ids={doc_ids}, batch_size={batch_size}, delay={delay}s")
 
     try:
-        # 使用scroll分页查询，避免内存溢出
+        # ── Scroll 初始化 ─────────────────────────────────────
+        _log(f"[ES] Initializing scroll query on index '{es_index}' ...")
         scroll = settings.docStoreConn.es.search(
             index=es_index,
             body=es_query,
@@ -91,10 +115,17 @@ def sync_chunks_to_milvus(
         )
         scroll_id = scroll["_scroll_id"]
         total_hits = scroll["hits"]["total"]["value"] if isinstance(scroll["hits"]["total"], dict) else scroll["hits"]["total"]
-        logger.info(f"Total chunks to sync: {total_hits}")
+        _log(f"[ES] Total chunks found in ES: {total_hits}")
 
+        if total_hits == 0:
+            _log(f"[ES] No chunks to sync for tenant '{tenant_id}', skipping", "WARNING")
+            settings.docStoreConn.es.clear_scroll(scroll_id=scroll_id)
+            return {"total": 0, "success": 0, "failed": 0, "duration": round(time.time() - start_time, 2)}
+
+        batch_num = 0
         while scroll["hits"]["hits"]:
             batch = scroll["hits"]["hits"]
+            batch_num += 1
             chunk_batch = []
 
             for hit in batch:
@@ -105,46 +136,58 @@ def sync_chunks_to_milvus(
                     "doc_id": source.get("doc_id", ""),
                     "tag_kwd": source.get("tag_kwd", []),
                 }
-                # 添加向量字段（自动匹配维度）
-                for k, v in source.items():
-                    if k.startswith("q_") and k.endswith("_vec"):
-                        chunk[k] = v
+                vec_fields = [k for k in source if k.startswith("q_") and k.endswith("_vec")]
+                for k in vec_fields:
+                    chunk[k] = source[k]
                 chunk_batch.append(chunk)
 
-            # 写入Milvus，复用现有insert逻辑，自动处理建表、错误容错
+            # 首批打印向量字段信息，方便排查维度问题
+            if batch_num == 1 and chunk_batch:
+                sample = chunk_batch[0]
+                vec_keys = [k for k in sample if k.startswith("q_") and k.endswith("_vec")]
+                vec_info = {k: len(sample[k]) for k in vec_keys if isinstance(sample[k], list)}
+                _log(f"[SAMPLE] First chunk id={sample['id']}, kb_id={sample['kb_id']}, "
+                     f"doc_id={sample['doc_id']}, vec_fields={vec_info}")
+
+            # ── 写入 Milvus ───────────────────────────────────
             try:
                 if chunk_batch:
                     settings.milvusConn.insert(tenant_id, chunk_batch)
                     success += len(chunk_batch)
                     total += len(chunk_batch)
-                    logger.info(f"Synced {total}/{total_hits} chunks, success={success}, failed={failed}")
+                    _log(f"[MILVUS] Batch #{batch_num}: inserted {len(chunk_batch)} chunks | "
+                         f"progress={total}/{total_hits} ({100*total//total_hits}%) | "
+                         f"success={success}, failed={failed}")
             except Exception as e:
                 failed += len(chunk_batch)
-                logger.error(f"Failed to sync batch of {len(chunk_batch)} chunks: {str(e)}", exc_info=True)
+                total += len(chunk_batch)
+                _log(f"[MILVUS] Batch #{batch_num}: FAILED to insert {len(chunk_batch)} chunks | "
+                     f"error={e}", "ERROR")
 
-            # 限流延时
             if delay > 0 and len(batch) == batch_size:
                 time.sleep(delay)
 
-            # 获取下一页
+            # ── 下一页 ────────────────────────────────────────
             try:
                 scroll = settings.docStoreConn.es.scroll(scroll_id=scroll_id, scroll="5m")
                 scroll_id = scroll["_scroll_id"]
-            except ElasticsearchException as e:
-                logger.error(f"ES scroll error: {str(e)}", exc_info=True)
+            except Exception as e:
+                _log(f"[ES] Scroll error, stopping: {e}", "ERROR")
                 break
 
-        # 清理scroll
+        # 清理 scroll
         try:
             settings.docStoreConn.es.clear_scroll(scroll_id=scroll_id)
+            _log("[ES] Scroll context cleared")
         except Exception:
             pass
 
     except Exception as e:
-        logger.error(f"Sync failed with error: {str(e)}", exc_info=True)
+        _log(f"[SYNC] Unexpected error: {e}", "ERROR")
+        logger.error("Sync failed", exc_info=True)
 
     duration = round(time.time() - start_time, 2)
-    logger.info(f"Sync completed! total={total}, success={success}, failed={failed}, duration={duration}s")
+    _log(f"[DONE] tenant={tenant_id} | total={total}, success={success}, failed={failed}, duration={duration}s")
 
     return {
         "total": total,
@@ -154,18 +197,41 @@ def sync_chunks_to_milvus(
     }
 
 
+def list_all_tenant_ids() -> List[str]:
+    """从ES中枚举所有 ragflow_{tenant_id} 索引，返回 tenant_id 列表"""
+    _log("[ES] Listing all ragflow_* indices ...")
+    try:
+        indices = settings.docStoreConn.es.indices.get_alias(index="ragflow_*")
+        tenant_ids = []
+        for idx_name in indices.keys():
+            if idx_name.startswith("ragflow_"):
+                tenant_ids.append(idx_name[len("ragflow_"):])
+        _log(f"[ES] Found {len(tenant_ids)} tenant index(es): {tenant_ids}")
+        return tenant_ids
+    except Exception as e:
+        _log(f"[ES] Failed to list indices: {e}", "ERROR")
+        logger.error("list_all_tenant_ids failed", exc_info=True)
+        return []
+
+
 if __name__ == "__main__":
     import argparse
-    import sys
     import os
+
+    _CLI_MODE = True
 
     # 初始化RAGFlow环境
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    from common.log_utils import init_root_logger
-    init_root_logger("milvus_sync")
+
+    # 确保 stdout 日志可见（不依赖日志文件）
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout)]
+    )
 
     parser = argparse.ArgumentParser(description="Sync ES chunk vectors to Milvus")
-    parser.add_argument("--tenant-id", required=True, help="Tenant ID to sync")
+    parser.add_argument("--tenant-id", required=False, help="Tenant ID to sync; omit to sync ALL tenants")
     parser.add_argument("--kb-ids", nargs="*", help="Optional list of knowledge base IDs to sync")
     parser.add_argument("--doc-ids", nargs="*", help="Optional list of document IDs to sync")
     parser.add_argument("--batch-size", type=int, default=100, help="Batch size for sync, default 100")
@@ -173,20 +239,45 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    result = sync_chunks_to_milvus(
-        tenant_id=args.tenant_id,
-        kb_ids=args.kb_ids,
-        doc_ids=args.doc_ids,
-        batch_size=args.batch_size,
-        delay=args.delay
-    )
+    _log("=" * 60)
+    _log("RAGFlow ES → Milvus Sync Tool")
+    _log("=" * 60)
 
-    print(f"\nSync Result:")
-    print(f"Total chunks: {result['total']}")
-    print(f"Success: {result['success']}")
-    print(f"Failed: {result['failed']}")
-    print(f"Duration: {result['duration']}s")
+    if args.tenant_id:
+        tenant_ids = [args.tenant_id]
+        _log(f"[MODE] Single tenant: {args.tenant_id}")
+    else:
+        _log("[MODE] All tenants (auto-discover from ES)")
+        tenant_ids = list_all_tenant_ids()
+        if not tenant_ids:
+            _log("No ragflow_* indices found in ES, nothing to sync.", "WARNING")
+            sys.exit(0)
 
-    if result["failed"] > 0:
-        sys.exit(1)
-    sys.exit(0)
+    _log(f"[PLAN] Will sync {len(tenant_ids)} tenant(s), batch_size={args.batch_size}, delay={args.delay}s")
+
+    total_all = success_all = failed_all = 0
+    for i, tid in enumerate(tenant_ids, 1):
+        _log(f"\n{'='*40}")
+        _log(f"[TENANT {i}/{len(tenant_ids)}] {tid}")
+        _log(f"{'='*40}")
+        result = sync_chunks_to_milvus(
+            tenant_id=tid,
+            kb_ids=args.kb_ids,
+            doc_ids=args.doc_ids,
+            batch_size=args.batch_size,
+            delay=args.delay
+        )
+        total_all += result["total"]
+        success_all += result["success"]
+        failed_all += result["failed"]
+
+    _log(f"\n{'='*60}")
+    _log("OVERALL SYNC RESULT")
+    _log(f"{'='*60}")
+    _log(f"Tenants synced : {len(tenant_ids)}")
+    _log(f"Total chunks   : {total_all}")
+    _log(f"Success        : {success_all}")
+    _log(f"Failed         : {failed_all}")
+    _log(f"{'='*60}")
+
+    sys.exit(1 if failed_all > 0 else 0)
