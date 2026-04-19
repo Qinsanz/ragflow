@@ -17,9 +17,16 @@
 import os
 import logging
 from typing import List, Dict, Optional
-from pymilvus import connections, Collection, FieldSchema, DataType, CollectionSchema, utility
 from common.decorator import singleton
 from common.config_utils import get_base_config
+
+# pymilvus is optional dependency, imported dynamically only when needed
+connections = None
+Collection = None
+FieldSchema = None
+DataType = None
+CollectionSchema = None
+utility = None
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +42,15 @@ class MilvusConnection:
 
         if self.enabled:
             logger.info(f"Milvus is enabled, connecting to {self.host}:{self.port}")
-            self.connect()
+            # Import pymilvus dynamically
+            try:
+                global connections, Collection, FieldSchema, DataType, CollectionSchema, utility
+                from pymilvus import connections, Collection, FieldSchema, DataType, CollectionSchema, utility
+                self.connect()
+            except ImportError as e:
+                logger.error(f"Failed to import pymilvus: {e}, Milvus feature will be disabled")
+                logger.error("To enable Milvus support, please install it with: pip install pymilvus>=2.4.0")
+                self.enabled = False
         else:
             logger.info("Milvus is disabled, skipping connection")
 

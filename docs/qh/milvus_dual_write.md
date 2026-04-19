@@ -24,10 +24,15 @@
 ### 标准三容器高可用部署（官方推荐生产环境）
 使用提供的`docker/docker-compose-qh-milvus.yml`编排文件部署，包含三个独立组件：
 ```bash
-# 1. 确认网络存在
+# 1. 预拉取镜像（需要代理时加 HTTPS_PROXY）
+HTTPS_PROXY=http://<代理IP>:<端口> docker pull milvusdb/milvus:v2.4.12
+HTTPS_PROXY=http://<代理IP>:<端口> docker pull docker.io/minio/minio:RELEASE.2023-03-20T20-16-18Z
+HTTPS_PROXY=http://<代理IP>:<端口> docker pull quay.io/coreos/etcd:v3.5.16
+
+# 2. 确认网络存在
 docker network ls | grep docker_ragflow || docker network create docker_ragflow
 
-# 2. 启动服务
+# 3. 启动服务
 docker-compose -f docker-compose-qh-milvus.yml up -d
 ```
 
