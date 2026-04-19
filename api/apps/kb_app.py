@@ -315,6 +315,14 @@ async def rm():
                     settings.docStoreConn.delete({"kb_id": kb.id}, search.index_name(kb.tenant_id), kb.id)
                     settings.docStoreConn.delete_idx(search.index_name(kb.tenant_id), kb.id)
                     logging.info(f"Dropped index for dataset {kb.id}")
+
+                    # Delete from Milvus if enabled
+                    if settings.milvusConn and settings.milvusConn.enabled:
+                        try:
+                            settings.milvusConn.delete_by_kb_id(kb.tenant_id, kb.id)
+                            logging.info(f"Deleted dataset {kb.id} from Milvus")
+                        except Exception as e:
+                            logging.warning(f"Failed to delete dataset from Milvus: {e}", exc_info=True)
                 except Exception as e:
                     logging.error(f"Failed to drop index for dataset {kb.id}: {e}")
 

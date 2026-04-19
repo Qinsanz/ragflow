@@ -195,6 +195,13 @@ async def set():
             v = 0.1 * v[0] + 0.9 * v[1] if doc.parser_id != ParserType.QA else v[1]
             _d["q_%d_vec" % len(v)] = v.tolist()
             settings.docStoreConn.update({"id": req["chunk_id"]}, _d, search.index_name(tenant_id), doc.kb_id)
+            # Update Milvus if enabled (delete old and insert new)
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.delete_by_chunk_ids(tenant_id, [req["chunk_id"]])
+                    settings.milvusConn.insert(tenant_id, [_d])
+                except Exception as e:
+                    logging.warning(f"Failed to update chunk in Milvus: {e}", exc_info=True)
 
             # update image
             image_base64 = req.get("image_base64", None)
@@ -261,6 +268,12 @@ async def rm():
                     condition = {"doc_id": req["doc_id"]}
                     try:
                         deleted_count = settings.docStoreConn.delete(condition, search.index_name(tenant_id), doc.kb_id)
+                        # Delete from Milvus if enabled
+                        if settings.milvusConn and settings.milvusConn.enabled:
+                            try:
+                                settings.milvusConn.delete_by_doc_id(tenant_id, req["doc_id"])
+                            except Exception as e:
+                                logging.warning(f"Failed to delete document chunks from Milvus: {e}", exc_info=True)
                     except Exception:
                         return get_data_error_result(message="Chunk deleting failure")
                     if deleted_count > 0:
@@ -276,6 +289,13 @@ async def rm():
                 deleted_count = settings.docStoreConn.delete(condition,
                                                              search.index_name(DocumentService.get_tenant_id(req["doc_id"])),
                                                              doc.kb_id)
+                # Delete from Milvus if enabled
+                if settings.milvusConn and settings.milvusConn.enabled:
+                    try:
+                        tenant_id = DocumentService.get_tenant_id(req["doc_id"])
+                        settings.milvusConn.delete_by_chunk_ids(tenant_id, req["chunk_ids"])
+                    except Exception as e:
+                        logging.warning(f"Failed to delete chunks from Milvus: {e}", exc_info=True)
             except Exception:
                 return get_data_error_result(message="Chunk deleting failure")
             if has_ids and deleted_count == 0:
@@ -369,6 +389,12 @@ async def create():
             v = 0.1 * v[0] + 0.9 * v[1]
             d["q_%d_vec" % len(v)] = v.tolist()
             settings.docStoreConn.insert([d], search.index_name(tenant_id), doc.kb_id)
+            # Insert into Milvus if enabled
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.insert(tenant_id, [d])
+                except Exception as e:
+                    logging.warning(f"Failed to insert chunk into Milvus: {e}", exc_info=True)
 
             DocumentService.increment_chunk_num(
                 doc.id, doc.kb_id, c, 1, 0)

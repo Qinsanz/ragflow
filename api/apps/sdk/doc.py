@@ -319,6 +319,12 @@ async def update_doc(tenant_id, dataset_id, document_id):
             if not e:
                 return get_error_data_result(message="Document not found!")
             settings.docStoreConn.delete({"doc_id": doc.id}, search.index_name(tenant_id), dataset_id)
+            # Also delete from Milvus
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.delete_by_doc_id(tenant_id, doc.id)
+                except Exception as e:
+                    logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
 
     if "enabled" in req:
         status = int(req["enabled"])
@@ -881,6 +887,12 @@ async def parse(tenant_id, dataset_id):
         info = {"run": "1", "progress": 0, "progress_msg": "", "chunk_num": 0, "token_num": 0}
         DocumentService.update_by_id(id, info)
         settings.docStoreConn.delete({"doc_id": id}, search.index_name(tenant_id), dataset_id)
+        # Also delete from Milvus
+        if settings.milvusConn and settings.milvusConn.enabled:
+            try:
+                settings.milvusConn.delete_by_doc_id(tenant_id, id)
+            except Exception as e:
+                logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
         TaskService.filter_delete([Task.doc_id == id])
         e, doc = DocumentService.get_by_id(id)
         doc = doc.to_dict()
@@ -967,6 +979,12 @@ async def stop_parsing(tenant_id, dataset_id):
         info = {"run": "2", "progress": 0, "chunk_num": 0}
         DocumentService.update_by_id(id, info)
         settings.docStoreConn.delete({"doc_id": doc[0].id}, search.index_name(tenant_id), dataset_id)
+        # Also delete from Milvus
+        if settings.milvusConn and settings.milvusConn.enabled:
+            try:
+                settings.milvusConn.delete_by_doc_id(tenant_id, doc[0].id)
+            except Exception as e:
+                logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
         success_count += 1
     if duplicate_messages:
         if success_count > 0:

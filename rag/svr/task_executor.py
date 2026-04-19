@@ -947,6 +947,15 @@ async def insert_chunks(task_id, task_tenant_id, task_dataset_id, chunks, progre
             error_message = f"Insert chunk error: {doc_store_result}, please check log file and Elasticsearch/Infinity status!"
             progress_callback(-1, msg=error_message)
             raise Exception(error_message)
+
+        # Dual write to Milvus if enabled
+        try:
+            if settings.milvusConn and settings.milvusConn.enabled:
+                await thread_pool_exec(settings.milvusConn.insert, task_tenant_id, chunks[b:b + settings.DOC_BULK_SIZE])
+        except Exception as e:
+            # Milvus write failure should not affect main flow
+            logging.warning(f"Failed to write chunks to Milvus: {e}", exc_info=True)
+
         chunk_ids = [chunk["id"] for chunk in chunks[:b + settings.DOC_BULK_SIZE]]
         chunk_ids_str = " ".join(chunk_ids)
         try:
@@ -955,6 +964,13 @@ async def insert_chunks(task_id, task_tenant_id, task_dataset_id, chunks, progre
             logging.warning(f"do_handle_task update_chunk_ids failed since task {task_id} is unknown.")
             doc_store_result = await thread_pool_exec(settings.docStoreConn.delete, {"id": chunk_ids},
                                                        search.index_name(task_tenant_id), task_dataset_id, )
+            # Also delete from Milvus
+            try:
+                if settings.milvusConn and settings.milvusConn.enabled:
+                    await thread_pool_exec(settings.milvusConn.delete_by_chunk_ids, task_tenant_id, chunk_ids)
+            except Exception as e:
+                logging.warning(f"Failed to delete chunks from Milvus during rollback: {e}", exc_info=True)
+
             tasks = []
             for chunk_id in chunk_ids:
                 tasks.append(asyncio.create_task(delete_image(task_dataset_id, chunk_id)))
@@ -1223,6 +1239,12 @@ async def do_handle_task(task):
                         search.index_name(task_tenant_id),
                         task_dataset_id,
                     )
+                    # Also delete from Milvus
+                    try:
+                        if settings.milvusConn and settings.milvusConn.enabled:
+                            await thread_pool_exec(settings.milvusConn.delete_by_doc_id, task_tenant_id, task_doc_id)
+                    except Exception as e:
+                        logging.warning(f"Failed to delete document {task_doc_id} from Milvus during task cancelation: {e}", exc_info=True)
             except Exception as e:
                 logging.exception(
                     f"Remove doc({task_doc_id}) from docStore failed when task({task_id}) canceled, exception: {e}")

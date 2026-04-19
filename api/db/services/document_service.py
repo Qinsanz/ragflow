@@ -527,6 +527,12 @@ class DocumentService(CommonService):
         # Delete chunks from doc store - this is critical, log errors
         try:
             settings.docStoreConn.delete({"doc_id": doc.id}, search.index_name(tenant_id), doc.kb_id)
+            # Also delete from Milvus
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.delete_by_doc_id(tenant_id, doc.id)
+                except Exception as e:
+                    logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
         except Exception as e:
             logging.error(f"Failed to delete chunks from doc store for document {doc.id}: {e}")
 

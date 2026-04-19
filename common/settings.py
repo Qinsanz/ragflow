@@ -36,6 +36,7 @@ from rag.utils.opendal_conn import OpenDALStorage
 from rag.utils.redis_conn import REDIS_CONN
 from rag.utils.s3_conn import RAGFlowS3
 from rag.utils.oss_conn import RAGFlowOSS
+from common.doc_store.milvus_conn import MilvusConnection
 
 from rag.nlp import search
 
@@ -119,6 +120,9 @@ OB = {}
 OSS = {}
 OS = {}
 GCS = {}
+MILVUS = {}
+
+milvusConn = None
 
 DOC_MAXIMUM_SIZE: int = 128 * 1024 * 1024
 DOC_BULK_SIZE: int = 4
@@ -257,7 +261,7 @@ def init_settings():
     FEISHU_OAUTH = get_base_config("oauth", {}).get("feishu")
     OAUTH_CONFIG = get_base_config("oauth", {})
 
-    global DOC_ENGINE, DOC_ENGINE_INFINITY, DOC_ENGINE_OCEANBASE, docStoreConn, ES, OB, OS, INFINITY
+    global DOC_ENGINE, DOC_ENGINE_INFINITY, DOC_ENGINE_OCEANBASE, docStoreConn, ES, OB, OS, INFINITY, milvusConn, MILVUS
     DOC_ENGINE = os.environ.get("DOC_ENGINE", "elasticsearch").strip()
     DOC_ENGINE_INFINITY = (DOC_ENGINE.lower() == "infinity")
     DOC_ENGINE_OCEANBASE = (DOC_ENGINE.lower() == "oceanbase")
@@ -283,6 +287,10 @@ def init_settings():
         docStoreConn = rag.utils.ob_conn.OBConnection()
     else:
         raise Exception(f"Not supported doc engine: {DOC_ENGINE}")
+
+    # Initialize Milvus connection
+    MILVUS = get_base_config("milvus", {})
+    milvusConn = MilvusConnection()
 
     global msgStoreConn
     # use the same engine for message store

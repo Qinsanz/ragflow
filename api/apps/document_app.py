@@ -658,6 +658,12 @@ async def run():
                     TaskService.filter_delete([Task.doc_id == id])
                     if settings.docStoreConn.index_exist(search.index_name(tenant_id), doc.kb_id):
                         settings.docStoreConn.delete({"doc_id": id}, search.index_name(tenant_id), doc.kb_id)
+                        # Also delete from Milvus
+                        if settings.milvusConn and settings.milvusConn.enabled:
+                            try:
+                                settings.milvusConn.delete_by_doc_id(tenant_id, id)
+                            except Exception as e:
+                                logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
 
                 if str(req["run"]) == TaskStatus.RUNNING.value:
                     if req.get("apply_kb"):
@@ -799,6 +805,12 @@ async def change_parser():
             DocumentService.delete_chunk_images(doc, tenant_id)
             if settings.docStoreConn.index_exist(search.index_name(tenant_id), doc.kb_id):
                 settings.docStoreConn.delete({"doc_id": doc.id}, search.index_name(tenant_id), doc.kb_id)
+                # Also delete from Milvus
+                if settings.milvusConn and settings.milvusConn.enabled:
+                    try:
+                        settings.milvusConn.delete_by_doc_id(tenant_id, doc.id)
+                    except Exception as e:
+                        logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
         return None
 
     try:
