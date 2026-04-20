@@ -254,7 +254,7 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
                 "vec_preview": preview,
             }
             if include_full_vector and vf:
-                sample["vec_full"] = s.get(vf)
+                sample["vec_full"] = list(s.get(vf, []))
             out["sample"] = sample
 
     except Exception as e:
@@ -305,6 +305,8 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
                 output_fields=["chunk_id", "kb_id", "doc_id", "tag_kwd", "vector"],
                 limit=16384,
             )
+            # Convert Milvus Row objects to native dict to avoid protobuf serialization issues
+            rows = [r.to_dict() if hasattr(r, "to_dict") else r for r in rows]
         except Exception as e:
             logger.error(f"[milvus_verify] query collection {cname} failed: {e}", exc_info=True)
             out["per_collection"][cname] = {"count": 0, "error": str(e)}
@@ -317,20 +319,21 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
 
         if rows and not first_sample_set:
             r0 = rows[0]
-            preview, dim, norm, nz = _vec_stats(r0.get("vector"))
+            vec = list(r0.get("vector", []))
+            preview, dim, norm, nz = _vec_stats(vec)
             sample = {
                 "collection": cname,
                 "chunk_id": r0.get("chunk_id"),
                 "kb_id": r0.get("kb_id"),
                 "doc_id": r0.get("doc_id"),
-                "tag_kwd": r0.get("tag_kwd"),
+                "tag_kwd": list(r0.get("tag_kwd", [])) if hasattr(r0.get("tag_kwd"), '__iter__') and not isinstance(r0.get("tag_kwd"), (str, bytes)) else r0.get("tag_kwd"),
                 "vec_dim": dim,
                 "vec_norm": norm,
                 "vec_non_zero": nz,
                 "vec_preview": preview,
             }
             if include_full_vector:
-                sample["vec_full"] = r0.get("vector")
+                sample["vec_full"] = vec
             out["sample"] = sample
             first_sample_set = True
 
@@ -358,7 +361,7 @@ def _compare_same_id_vector(es_info: dict, milvus_info: dict, tenant_id: str, in
         r = settings.docStoreConn.es.get(index=es_index, id=pick, _source=["q_*_vec"])
         src = r.get("_source", {})
         vf = next((k for k in src if k.startswith("q_") and k.endswith("_vec") and isinstance(src[k], list)), None)
-        es_vec = src.get(vf) if vf else None
+        es_vec = list(src.get(vf, [])) if vf else None
         es_prev, _, es_norm, _ = _vec_stats(es_vec)
         cmp["es_vec_preview"] = es_prev
     except Exception as e:
@@ -373,8 +376,10 @@ def _compare_same_id_vector(es_info: dict, milvus_info: dict, tenant_id: str, in
             esc = pick.replace('"', '\\"')
             rows = col.query(expr=f'chunk_id == "{esc}"',
                              output_fields=["chunk_id", "vector"], limit=2)
+            # Convert Milvus Row objects to native dict
+            rows = [r.to_dict() if hasattr(r, "to_dict") else r for r in rows]
             if rows:
-                mv = rows[0].get("vector")
+                mv = list(rows[0].get("vector", []))
                 mv_prev, _, mv_norm, _ = _vec_stats(mv)
                 cmp["milvus_vec_preview"] = mv_prev
                 cmp["preview_equal"] = (es_prev == mv_prev)
