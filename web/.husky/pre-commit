@@ -1,2 +1,10 @@
 cd web
-npx lint-staged
+
+if command -v npx >/dev/null 2>&1; then
+  npx lint-staged
+elif command -v npm >/dev/null 2>&1; then
+  npm exec -- lint-staged
+else
+  echo "Error: neither npx nor npm is available in PATH."
+  exit 127
+fi
