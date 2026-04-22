@@ -241,3 +241,53 @@ chown -R 1000:1000 /home/epro/project/ragflow/data/elasticsearch
 ```bash
 docker network ls | grep ragflow
 ```
+
+## 主 MinIO 恢复（事故预案）
+
+### 症状
+- `docker ps | grep minio` 只看到 `ragflow-milvus-minio`，没有 `ragflow-minio`
+- 前端能登录、知识库列表正常，但老文档"下载原文"失败、看不到原始文件
+- `/home/epro/project/ragflow/data/minio/` 目录下 bucket 完整（≈数百 MB 起）
+- 事发时机通常是最近用 `docker-compose-qh-milvus.yml` 起过 Milvus 栈
+
+### 根因
+旧版 `docker-compose-qh-milvus.yml` 里 `services.minio` 的 service 名和主栈 `docker-compose-base.yml` 里的 `services.minio` 重名，同 project 下被 compose 判定为"同一 service 的配置变更"，于是把主 `ragflow-minio` 容器吃掉重建成 `ragflow-milvus-minio`（挂到 `${DATA_DIR}/milvus-minio` 这个新空目录）。主 MinIO 老数据 bind mount 在 `${DATA_DIR}/minio` 原地没动，只是没容器挂它了。Milvus 侧 MinIO 又在 `docker_ragflow` 网络里占用了 DNS alias `minio`，`ragflow-qh` 访问 `minio:9000` 解析到空桶，表象就是"数据全丢"。
+
+2026-04-22 之后 compose 已把 service 名统一改成 `milvus-minio`/`milvus-etcd`，新环境不会再触发。**下面步骤是给老环境救急用的**。
+
+### 恢复步骤
+```bash
+# 1. 先把占着 minio alias 的 ragflow-milvus-minio 改名
+#    （Milvus 主容器连的是 container name ragflow-milvus-minio:9000，不受 alias 影响）
+docker network disconnect docker_ragflow ragflow-milvus-minio
+docker network connect --alias milvus-minio docker_ragflow ragflow-milvus-minio
+
+# 2. 起回主 ragflow-minio，带 alias minio，挂老数据目录
+docker run -d \
+  --name ragflow-minio \
+  --restart unless-stopped \
+  --network docker_ragflow \
+  --network-alias minio \
+  -p 29000:9000 \
+  -p 29001:9001 \
+  -v /home/epro/project/ragflow/data/minio:/data \
+  -e MINIO_ROOT_USER=rag_flow \
+  -e MINIO_ROOT_PASSWORD=infini_rag_flow \
+  quay.io/minio/minio:RELEASE.2025-06-13T11-33-47Z \
+  server /data --console-address ":9001"
+
+# 3. 验证
+docker logs --tail=20 ragflow-minio
+curl -sf http://127.0.0.1:29000/minio/health/live && echo "MINIO OK"
+# 浏览器 http://<host>:29001 用 rag_flow / infini_rag_flow 登录，bucket 列表应该完整
+
+# 4. 重启 ragflow-qh 刷新 MinIO 连接池
+docker restart docker-ragflow-qh
+
+# 5. 前端冒烟：老文档 → 下载原文 → 成功即恢复
+```
+
+### 后续规范化
+上面 `docker run` 起的 `ragflow-minio` 不受 compose 管理。未来如果想把主 MinIO 也纳回 compose（走 `docker-compose-base.yml` 里的 `services.minio`），需要：
+1. `docker stop ragflow-minio && docker rm ragflow-minio`
+2. `cd docker && docker compose -f docker-compose-base.yml up -d minio`（compose 会按 base 配置重建容器，container_name 仍是 `ragflow-minio`，挂的仍是 `${DATA_DIR}/minio`，数据连续）

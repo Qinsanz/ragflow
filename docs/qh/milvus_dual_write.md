@@ -36,6 +36,21 @@ docker network ls | grep docker_ragflow || docker network create docker_ragflow
 docker-compose -f docker-compose-qh-milvus.yml up -d
 ```
 
+> **service 命名强约束**：本 compose 里三个 service 名必须是 `milvus-qh` / `milvus-etcd` / `milvus-minio`（均带 `milvus-` 前缀），**不要**改成 `etcd` / `minio`。主栈 `docker-compose-base.yml` 里已有 `services.minio`，同 compose project 下重名会被 compose 视为"同一 service 的配置变更"，把主 `ragflow-minio` 容器吃掉重建成 `ragflow-milvus-minio`，前端表现为 MinIO 数据全丢（实际 bind mount 老数据没被动过，只是没容器挂它）。2026-04 曾踩过一次。
+
+### 从旧版 compose（service 叫 `etcd` / `minio`）升级
+若服务器上跑的是 2026-04-22 之前的旧版（容器 compose service label 还是 `minio`/`etcd`），直接 `git pull` 到新版 compose 后 `up -d` 会因 `container_name` 占用报错。正确步骤：
+```bash
+# 1. 彻底清掉旧 Milvus 三容器（容器删除即可，bind mount 数据目录不会被动）
+docker rm -f ragflow-milvus ragflow-milvus-etcd ragflow-milvus-minio
+
+# 2. 以新 compose 起
+cd docker && docker compose -f docker-compose-qh-milvus.yml up -d
+
+# 3. 若主 ragflow-minio 此前也被旧版误"吃"过，需要单独起主 MinIO，参考
+#    docs/qh/custom-build-deploy.md 的"主 MinIO 恢复"小节
+```
+
 > 端口说明：Milvus 容器内 gRPC 服务端口是 `19530`；`docker/.env` 中的 `MILVUS_PORT`（默认 `29530`）是宿主机映射端口（`29530:19530`）。容器间同网络访问通常用 `ragflow-milvus:19530`，宿主机访问用 `<host>:29530`。
 
 部署完成后会自动创建三个服务：
