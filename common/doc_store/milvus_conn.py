@@ -38,6 +38,10 @@ class MilvusConnection:
         self.host = os.getenv("MILVUS_HOST", milvus_config.get("host", "localhost"))
         self.port = os.getenv("MILVUS_PORT", milvus_config.get("port", "19530"))
         self.enabled = os.getenv("MILVUS_ENABLED", str(milvus_config.get("enabled", False))).lower() == "true"
+        self.collection_prefix = (
+            os.getenv("MILVUS_COLLECTION_PREFIX", milvus_config.get("collection_prefix", "ragflow_")).strip()
+            or "ragflow_"
+        )
         self.alias = "default"
 
         if self.enabled:
@@ -84,17 +88,29 @@ class MilvusConnection:
         Each embedding dimension gets its own collection so one tenant can mix
         multiple embedding models (e.g. q_1024_vec and q_768_vec from different KBs).
         """
-        return f"ragflow_{tenant_id}_d{vector_dim}"
+        return f"{self.collection_prefix}{tenant_id}_d{vector_dim}"
+
+    def _get_tenant_prefixes(self, tenant_id: str) -> List[str]:
+        """
+        Return all accepted prefixes for this tenant.
+        - Primary: configurable MILVUS_COLLECTION_PREFIX
+        - Legacy: hardcoded ragflow_ used by old deployments
+        """
+        primary = f"{self.collection_prefix}{tenant_id}"
+        legacy = f"ragflow_{tenant_id}"
+        return [primary] if primary == legacy else [primary, legacy]
 
     def _list_tenant_collections(self, tenant_id: str) -> List[str]:
         """
         List all Milvus collections belonging to this tenant.
-        Matches new-style `ragflow_{tenant}_d{dim}` and legacy `ragflow_{tenant}`
-        so delete/drop operations cover data written before the dim-per-collection change.
+        Matches:
+        - configured `{prefix}{tenant}_d{dim}` and `{prefix}{tenant}`
+        - legacy `ragflow_{tenant}_d{dim}` and `ragflow_{tenant}`
+        so delete/drop operations cover data written before prefix or dim naming changes.
         """
         if not self.enabled:
             return []
-        prefix = f"ragflow_{tenant_id}"
+        prefixes = self._get_tenant_prefixes(tenant_id)
         try:
             all_cols = utility.list_collections(using=self.alias)
         except Exception as e:
@@ -102,13 +118,15 @@ class MilvusConnection:
             return []
         result = []
         for name in all_cols:
-            if name == prefix:
-                result.append(name)
-                continue
-            suffix = name[len(prefix):] if name.startswith(prefix) else ""
-            # match only `_d<digits>` suffix, not other tenants that share a prefix
-            if suffix.startswith("_d") and suffix[2:].isdigit():
-                result.append(name)
+            for prefix in prefixes:
+                if name == prefix:
+                    result.append(name)
+                    break
+                suffix = name[len(prefix):] if name.startswith(prefix) else ""
+                # match only `_d<digits>` suffix, not other tenants that share a prefix
+                if suffix.startswith("_d") and suffix[2:].isdigit():
+                    result.append(name)
+                    break
         return result
 
     @staticmethod
@@ -187,12 +205,18 @@ class MilvusConnection:
             return False
 
         try:
-            # Extract vector field from first chunk
-            first_chunk = chunks[0]
+            # Extract vector field by scanning all chunks, not just the first one.
+            # Caller may pass a mixed batch where the head chunk is KG/empty (no vec)
+            # while subsequent chunks carry q_{dim}_vec; we must not reject the whole
+            # batch based on a non-representative head.
             vector_field = None
-            for key in first_chunk.keys():
-                if key.startswith("q_") and key.endswith("_vec"):
-                    vector_field = key
+            for c in chunks:
+                for key in c.keys():
+                    if key.startswith("q_") and key.endswith("_vec") \
+                            and isinstance(c[key], list) and c[key]:
+                        vector_field = key
+                        break
+                if vector_field:
                     break
 
             if not vector_field:

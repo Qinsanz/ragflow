@@ -1284,6 +1284,13 @@ async def add_chunk(tenant_id, dataset_id, document_id):
     d["q_%d_vec" % len(v)] = v.tolist()
     settings.docStoreConn.insert([d], search.index_name(tenant_id), dataset_id)
 
+    # Dual-write to Milvus if enabled. insert() uses upsert semantics keyed by chunk_id.
+    if settings.milvusConn and settings.milvusConn.enabled:
+        try:
+            settings.milvusConn.insert(tenant_id, [d])
+        except Exception as e:
+            logging.warning(f"Failed to insert chunk into Milvus: {e}", exc_info=True)
+
     DocumentService.increment_chunk_num(doc.id, doc.kb_id, c, 1, 0)
     # rename keys
     key_mapping = {
@@ -1374,6 +1381,12 @@ async def rm_chunk(tenant_id, dataset_id, document_id):
             chunk_number = settings.docStoreConn.delete(condition, search.index_name(tenant_id), dataset_id)
             if chunk_number != 0:
                 DocumentService.decrement_chunk_num(document_id, dataset_id, 1, chunk_number, 0)
+            # Dual-delete from Milvus if enabled
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.delete_by_doc_id(tenant_id, document_id)
+                except Exception as e:
+                    logging.warning(f"Failed to delete document chunks from Milvus: {e}", exc_info=True)
             return get_result(message=f"deleted {chunk_number} chunks")
         else:
             return get_result()
@@ -1384,6 +1397,12 @@ async def rm_chunk(tenant_id, dataset_id, document_id):
     chunk_number = settings.docStoreConn.delete(condition, search.index_name(tenant_id), dataset_id)
     if chunk_number != 0:
         DocumentService.decrement_chunk_num(document_id, dataset_id, 1, chunk_number, 0)
+    # Dual-delete from Milvus if enabled
+    if settings.milvusConn and settings.milvusConn.enabled and unique_chunk_ids:
+        try:
+            settings.milvusConn.delete_by_chunk_ids(tenant_id, unique_chunk_ids)
+        except Exception as e:
+            logging.warning(f"Failed to delete chunks from Milvus: {e}", exc_info=True)
     if chunk_number != len(unique_chunk_ids):
         if len(unique_chunk_ids) == 0:
             return get_result(message=f"deleted {chunk_number} chunks")
@@ -1508,6 +1527,21 @@ async def update_chunk(tenant_id, dataset_id, document_id, chunk_id):
     v = 0.1 * v[0] + 0.9 * v[1] if doc.parser_id != ParserType.QA else v[1]
     d["q_%d_vec" % len(v)] = v.tolist()
     settings.docStoreConn.update({"id": chunk_id}, d, search.index_name(tenant_id), dataset_id)
+
+    # Dual-write to Milvus if enabled. insert() uses upsert semantics keyed by chunk_id.
+    # Populate kb_id/doc_id/tag_kwd so the Milvus record remains consistent with ES and
+    # can still be targeted by later KB/doc-level deletions.
+    if settings.milvusConn and settings.milvusConn.enabled:
+        try:
+            milvus_d = dict(d)
+            milvus_d.setdefault("kb_id", dataset_id)
+            milvus_d.setdefault("doc_id", document_id)
+            if "tag_kwd" not in milvus_d:
+                milvus_d["tag_kwd"] = chunk.get("tag_kwd", [])
+            settings.milvusConn.insert(tenant_id, [milvus_d])
+        except Exception as e:
+            logging.warning(f"Failed to update chunk in Milvus: {e}", exc_info=True)
+
     return get_result()
 
 

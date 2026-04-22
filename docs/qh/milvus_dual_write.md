@@ -11,7 +11,7 @@
 | `MILVUS_ENABLED` | `false` | 是否启用Milvus双写 |
 | `MILVUS_HOST` | `ragflow-milvus` | Milvus服务器地址 |
 | `MILVUS_PORT` | `29530` | Milvus服务端口 |
-| `MILVUS_COLLECTION_PREFIX` | `ragflow_` | Milvus集合名前缀，和ES索引命名保持一致 |
+| `MILVUS_COLLECTION_PREFIX` | `ragflow_` | Milvus集合名前缀，默认 `ragflow_`（例如 `ragflow_{tenant_id}_d{dim}`） |
 | `MILVUS_MONITOR_PORT` | `29090` | Milvus监控API端口 |
 | `MILVUS_MEM_LIMIT` | `4g` | Milvus服务内存上限 |
 | `MILVUS_MEM_RESERVE` | `2g` | Milvus服务预留内存 |
@@ -35,6 +35,8 @@ docker network ls | grep docker_ragflow || docker network create docker_ragflow
 # 3. 启动服务
 docker-compose -f docker-compose-qh-milvus.yml up -d
 ```
+
+> 端口说明：Milvus 容器内 gRPC 服务端口是 `19530`；`docker/.env` 中的 `MILVUS_PORT`（默认 `29530`）是宿主机映射端口（`29530:19530`）。容器间同网络访问通常用 `ragflow-milvus:19530`，宿主机访问用 `<host>:29530`。
 
 部署完成后会自动创建三个服务：
 | 容器名 | 端口 | 作用 | 数据挂载目录 |
@@ -350,7 +352,7 @@ docker logs -f --tail 50 ragflow-milvus   # 确认不再出现 Access Key 报错
 ### 请求示例
 ```bash
 curl -H "Authorization: <token>" \
-  "http://<ragflow-host>/v1/milvus/verify?doc_id=<DOC_ID>"
+  "http://<ragflow-host>/api/v1/milvus/verify?doc_id=<DOC_ID>"
 ```
 
 ### 响应字段（关键部分）
@@ -415,7 +417,7 @@ curl -H "Authorization: <token>" \
 | status | 说明 | 怎么修 |
 |--------|------|--------|
 | `OK` | Milvus 条数 = ES 期望条数且 ID 全匹配 | 无需处理 |
-| `MISSING_IN_MILVUS` | ES 有而 Milvus 没有 | 重跑文档解析，或调 `/milvus/sync` 指定 doc_ids |
+| `MISSING_IN_MILVUS` | ES 有而 Milvus 没有 | 重跑文档解析，或调 `/api/v1/milvus/sync` 指定 doc_ids |
 | `ORPHAN_IN_MILVUS` | Milvus 多出 ES 没有的 chunk | 调 `delete_by_doc_id` 清掉再 sync |
 | `MIXED` | 两边互相有独占 | 建议 drop collection 后全量 sync |
 | `ES_ONLY` | Milvus 完全没这个 doc | 检查 `MILVUS_ENABLED` 是否生效，或没触发解析 |

@@ -195,11 +195,15 @@ async def set():
             v = 0.1 * v[0] + 0.9 * v[1] if doc.parser_id != ParserType.QA else v[1]
             _d["q_%d_vec" % len(v)] = v.tolist()
             settings.docStoreConn.update({"id": req["chunk_id"]}, _d, search.index_name(tenant_id), doc.kb_id)
-            # Update Milvus if enabled (delete old and insert new)
+            # Update Milvus if enabled. insert() uses upsert semantics keyed by chunk_id,
+            # so a prior delete is unnecessary. We augment _d with kb_id/doc_id so the
+            # Milvus record keeps the fields required for later KB/doc-level deletion.
             if settings.milvusConn and settings.milvusConn.enabled:
                 try:
-                    settings.milvusConn.delete_by_chunk_ids(tenant_id, [req["chunk_id"]])
-                    settings.milvusConn.insert(tenant_id, [_d])
+                    milvus_d = dict(_d)
+                    milvus_d.setdefault("kb_id", doc.kb_id)
+                    milvus_d.setdefault("doc_id", req["doc_id"])
+                    settings.milvusConn.insert(tenant_id, [milvus_d])
                 except Exception as e:
                     logging.warning(f"Failed to update chunk in Milvus: {e}", exc_info=True)
 
