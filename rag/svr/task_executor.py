@@ -1419,7 +1419,50 @@ async def main():
     """)
     logging.info(f'RAGFlow version: {get_ragflow_version()}')
     show_configs()
+
+    # ─────────────── 启动环境变量诊断打印（用于排查双写/NLTK 等问题） ───────────────
+    _diag_keys = [
+        "MILVUS_ENABLED", "MILVUS_HOST", "MILVUS_PORT", "MILVUS_COLLECTION_PREFIX",
+        "NLTK_DATA", "PYTHONPATH",
+        "DOC_ENGINE", "ES_HOST", "ES_PORT",
+        "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DBNAME",
+        "MINIO_HOST", "MINIO_PORT", "MINIO_USER",
+        "REDIS_HOST", "REDIS_PORT",
+        "TEI_HOST", "TEI_PORT",
+        "DOC_BULK_SIZE", "EMBEDDING_BATCH_SIZE", "LOG_LEVEL",
+    ]
+    logging.info("===================== TASK_EXECUTOR ENV DIAG =====================")
+    for k in _diag_keys:
+        v = os.environ.get(k)
+        if k == "MYSQL_PASSWORD" or k.endswith("_PASSWORD"):
+            v = "***" if v else None
+        logging.info(f"  {k} = {v!r}")
+    logging.info("==================================================================")
+
     settings.init_settings()
+
+    # ─────────────── init_settings 之后再打印 milvusConn 实际状态 ───────────────
+    try:
+        mc = getattr(settings, "milvusConn", None)
+        if mc is None:
+            logging.error("[MILVUS DIAG] settings.milvusConn is None after init_settings!")
+        else:
+            logging.info("===================== MILVUS CONN STATUS =====================")
+            logging.info(f"  milvusConn.enabled = {mc.enabled}")
+            logging.info(f"  milvusConn.host    = {getattr(mc, 'host', None)}")
+            logging.info(f"  milvusConn.port    = {getattr(mc, 'port', None)}")
+            logging.info(f"  milvusConn.collection_prefix = {getattr(mc, 'collection_prefix', None)}")
+            if mc.enabled:
+                try:
+                    from pymilvus import utility as _u
+                    cols = _u.list_collections(using=getattr(mc, "alias", "default"))
+                    logging.info(f"  milvus collections (visible) = {cols}")
+                except Exception as _e:
+                    logging.warning(f"  milvus list_collections failed: {_e}")
+            logging.info("==============================================================")
+    except Exception as _e:
+        logging.error(f"[MILVUS DIAG] failed to print milvusConn status: {_e}", exc_info=True)
+
     settings.check_and_install_torch()
     logging.info(f'default embedding config: {settings.EMBEDDING_CFG}')
     settings.print_rag_settings()
