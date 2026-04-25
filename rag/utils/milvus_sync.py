@@ -79,7 +79,14 @@ def sync_chunks_to_milvus(
         _log("Please check: 1) MILVUS_ENABLED=true environment variable is set 2) pymilvus>=2.4.0 is installed 3) Milvus server is accessible", "ERROR")
         return dict(_empty_result)
 
-    _log(f"[CHECK] Milvus connection: OK (enabled={settings.milvusConn.enabled})")
+    # enabled=True 但当前实际未连上时，主动触发一次重连。失败则中止 sync——
+    # 否则会白扫一遍 ES 然后写入全部失败，浪费时间还污染统计。
+    if hasattr(settings.milvusConn, "_ensure_connected") and not settings.milvusConn._ensure_connected():
+        _log(f"Milvus is enabled but not reachable ({settings.milvusConn.host}:{settings.milvusConn.port}), sync aborted", "ERROR")
+        _log("Please check: Milvus container is up and the port is reachable from this process.", "ERROR")
+        return dict(_empty_result)
+
+    _log(f"[CHECK] Milvus connection: OK (enabled={settings.milvusConn.enabled}, connected={getattr(settings.milvusConn, '_connected', 'N/A')})")
 
     if not hasattr(settings.docStoreConn, "es"):
         _log("milvus_sync only supports DOC_ENGINE=elasticsearch. "
@@ -401,6 +408,9 @@ if __name__ == "__main__":
         _log(f"[PLAN] Backfill scalar indexes on {len(tenant_ids)} tenant(s)")
         if not settings.milvusConn or not settings.milvusConn.enabled:
             _log("Milvus is not enabled, abort", "ERROR")
+            sys.exit(1)
+        if hasattr(settings.milvusConn, "_ensure_connected") and not settings.milvusConn._ensure_connected():
+            _log(f"Milvus enabled but not reachable ({settings.milvusConn.host}:{settings.milvusConn.port}), abort", "ERROR")
             sys.exit(1)
 
         total_built = 0

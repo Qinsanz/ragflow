@@ -1448,11 +1448,17 @@ async def main():
             logging.error("[MILVUS DIAG] settings.milvusConn is None after init_settings!")
         else:
             logging.info("===================== MILVUS CONN STATUS =====================")
-            logging.info(f"  milvusConn.enabled = {mc.enabled}")
-            logging.info(f"  milvusConn.host    = {getattr(mc, 'host', None)}")
-            logging.info(f"  milvusConn.port    = {getattr(mc, 'port', None)}")
+            logging.info(f"  milvusConn.enabled    = {mc.enabled}")
+            logging.info(f"  milvusConn.connected  = {getattr(mc, '_connected', None)}")
+            logging.info(f"  milvusConn.host       = {getattr(mc, 'host', None)}")
+            logging.info(f"  milvusConn.port       = {getattr(mc, 'port', None)}")
             logging.info(f"  milvusConn.collection_prefix = {getattr(mc, 'collection_prefix', None)}")
-            if mc.enabled:
+            # enabled=True 但首次未连上时，触发一次惰性重连看实时状态（不阻塞启动）
+            if mc.enabled and hasattr(mc, "_ensure_connected") and not mc._connected:
+                logging.info("  attempting initial reconnect for diag…")
+                mc._ensure_connected()
+                logging.info(f"  milvusConn.connected (after retry) = {mc._connected}")
+            if mc.enabled and mc._connected:
                 try:
                     from pymilvus import utility as _u
                     cols = _u.list_collections(using=getattr(mc, "alias", "default"))

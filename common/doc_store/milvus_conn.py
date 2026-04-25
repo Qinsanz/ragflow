@@ -15,6 +15,7 @@
 #
 
 import os
+import time
 import logging
 from typing import List, Dict, Optional
 from common.decorator import singleton
@@ -32,17 +33,27 @@ logger = logging.getLogger(__name__)
 
 @singleton
 class MilvusConnection:
+    # 连接失败后的重连节流：避免每次操作都重连导致雪崩，30 秒内只尝试一次。
+    _RECONNECT_INTERVAL_SEC = 30
+
     def __init__(self):
         # Load Milvus configuration, environment variables take precedence over config file
         milvus_config = get_base_config("milvus", {})
         self.host = os.getenv("MILVUS_HOST", milvus_config.get("host", "localhost"))
         self.port = os.getenv("MILVUS_PORT", milvus_config.get("port", "19530"))
+        # enabled 表示"配置层面是否启用 Milvus"，仅由用户配置决定，不会因为运行时连不上而被翻成 False
         self.enabled = os.getenv("MILVUS_ENABLED", str(milvus_config.get("enabled", False))).lower() == "true"
         self.collection_prefix = (
             os.getenv("MILVUS_COLLECTION_PREFIX", milvus_config.get("collection_prefix", "ragflow_")).strip()
             or "ragflow_"
         )
         self.alias = "default"
+
+        # 实际连接状态。和 enabled 解耦：
+        #   enabled=True + connected=False → 配置启用但当前连不上，会按节流自动重连
+        #   enabled=False                  → 用户主动关闭，所有操作直接早退
+        self._connected = False
+        self._last_connect_attempt = 0.0
 
         if self.enabled:
             logger.info(f"Milvus is enabled (MILVUS_ENABLED={self.enabled}), connecting to {self.host}:{self.port}")
@@ -51,22 +62,26 @@ class MilvusConnection:
                 global connections, Collection, FieldSchema, DataType, CollectionSchema, utility
                 from pymilvus import connections, Collection, FieldSchema, DataType, CollectionSchema, utility
                 logger.info("Successfully imported pymilvus")
+                # 首次连接失败不再禁用 enabled —— 由 _ensure_connected 在后续操作时按节流重连，
+                # Milvus 容器晚启动 / 临时网络抖动场景下能自动恢复，不再需要重启 ragflow 进程。
                 self.connect()
             except ImportError as e:
                 logger.error(f"Failed to import pymilvus: {e}, Milvus feature will be disabled")
                 logger.error("To enable Milvus support, please install it with: pip install pymilvus>=2.4.0")
+                # 缺依赖是不可恢复错误，确实需要禁用
                 self.enabled = False
             except Exception as e:
                 logger.error(f"Unexpected error during Milvus initialization: {e}", exc_info=True)
-                self.enabled = False
+                # 这里是 import 之外的初始化异常，保持连接失败语义（不关 enabled，留给 _ensure_connected 重试）
         else:
             logger.info("Milvus is disabled (MILVUS_ENABLED=false), skipping connection")
 
     def connect(self) -> None:
-        """Connect to Milvus server"""
+        """Connect to Milvus server. 连接结果反映在 self._connected，不再翻动 self.enabled。"""
         if not self.enabled:
             return
 
+        self._last_connect_attempt = time.time()
         try:
             if connections.has_connection(self.alias):
                 connections.disconnect(self.alias)
@@ -76,11 +91,31 @@ class MilvusConnection:
                 host=self.host,
                 port=self.port
             )
-            logger.info("Successfully connected to Milvus")
+            self._connected = True
+            logger.info(f"Successfully connected to Milvus at {self.host}:{self.port}")
         except Exception as e:
-            logger.error(f"Failed to connect to Milvus: {e}", exc_info=True)
-            # Disable on connection failure
-            self.enabled = False
+            self._connected = False
+            logger.error(f"Failed to connect to Milvus at {self.host}:{self.port}: {e}", exc_info=True)
+
+    def _ensure_connected(self) -> bool:
+        """
+        惰性连接 + 节流重连：
+        - enabled=False           → 直接 False（用户配置层面就关了）
+        - 已 connected           → True
+        - 距上次尝试 < 30s       → 继续返回 False（避免每次操作都打 Milvus，引发雪崩日志）
+        - 否则尝试 connect 一次   → 返回最新状态
+        所有公开操作进入时都先调一次本方法，Milvus 后启动 / 临时不可达时能自愈。
+        """
+        if not self.enabled:
+            return False
+        if self._connected:
+            return True
+        now = time.time()
+        if now - self._last_connect_attempt < self._RECONNECT_INTERVAL_SEC:
+            return False
+        logger.info(f"Milvus disconnected, attempting reconnect to {self.host}:{self.port}")
+        self.connect()
+        return self._connected
 
     def _get_collection_name(self, tenant_id: str, vector_dim: int) -> str:
         """
@@ -108,7 +143,7 @@ class MilvusConnection:
         - legacy `ragflow_{tenant}_d{dim}` and `ragflow_{tenant}`
         so delete/drop operations cover data written before prefix or dim naming changes.
         """
-        if not self.enabled:
+        if not self._ensure_connected():
             return []
         prefixes = self._get_tenant_prefixes(tenant_id)
         try:
@@ -140,7 +175,7 @@ class MilvusConnection:
         One collection per (tenant, dim) — so a tenant can hold chunks from
         KBs using different embedding models without dim conflict.
         """
-        if not self.enabled:
+        if not self._ensure_connected():
             return None
 
         collection_name = self._get_collection_name(tenant_id, vector_dim)
@@ -199,7 +234,7 @@ class MilvusConnection:
         - 非破坏：每个 collection 处理时短暂 release，建完自动 reload
         - 返回 {collection_name: [本次新建的字段]}，空 dict 表示全已存在或无 collection
         """
-        if not self.enabled:
+        if not self._ensure_connected():
             return {}
 
         target = self._scalar_index_params()
@@ -246,7 +281,9 @@ class MilvusConnection:
             - q_{dim}_vec: embedding vector
         :return: True if successful, False otherwise
         """
-        if not self.enabled or not chunks:
+        if not chunks:
+            return False
+        if not self._ensure_connected():
             return False
 
         # Validate input parameters
@@ -365,7 +402,7 @@ class MilvusConnection:
 
     def delete_by_doc_id(self, tenant_id: str, doc_id: str) -> int:
         """Delete all chunks belonging to a document across all tenant collections."""
-        if not self.enabled:
+        if not self._ensure_connected():
             return 0
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
@@ -379,7 +416,9 @@ class MilvusConnection:
 
     def delete_by_chunk_ids(self, tenant_id: str, chunk_ids: List[str]) -> int:
         """Delete chunks by IDs across all tenant collections."""
-        if not self.enabled or not chunk_ids:
+        if not chunk_ids:
+            return 0
+        if not self._ensure_connected():
             return 0
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
@@ -394,7 +433,7 @@ class MilvusConnection:
 
     def delete_by_kb_id(self, tenant_id: str, kb_id: str) -> int:
         """Delete all chunks belonging to a knowledge base across all tenant collections."""
-        if not self.enabled:
+        if not self._ensure_connected():
             return 0
         if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
             logger.error("Invalid tenant_id parameter")
@@ -418,7 +457,7 @@ class MilvusConnection:
 
         Returns: list of collection names actually dropped.
         """
-        if not self.enabled:
+        if not self._ensure_connected():
             return []
         dropped: List[str] = []
         prefixes = self._get_tenant_prefixes(tenant_id)
@@ -456,7 +495,7 @@ class MilvusConnection:
         Drop ALL Milvus collections belonging to this tenant (all dims + legacy).
         :return: True if every matched collection was dropped (or none existed).
         """
-        if not self.enabled:
+        if not self._ensure_connected():
             return False
 
         collections = self._list_tenant_collections(tenant_id)

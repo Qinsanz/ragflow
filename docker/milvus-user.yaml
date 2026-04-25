@@ -1,0 +1,9 @@
+# Milvus user-level config override. Mounted to /milvus/configs/user.yaml,
+# 优先级高于镜像内置的 /milvus/configs/milvus.yaml。
+#
+# 这里只为统一端口：让 Milvus 内部监听 29530（默认是 19530）。
+# 这样 docker network 内访问 ragflow-milvus:29530 与宿主机 localhost:29530
+# 走同一个端口，本地开发与服务器部署 .env 完全一致，不再有"内 19530 / 外 29530"
+# 的双语义带来的混乱。
+proxy:
+  port: 29530

@@ -8,11 +8,18 @@ services:
     container_name: ragflow-milvus
     image: milvusdb/milvus:v2.4.12
     command: ["milvus", "run", "standalone"]
+    # 端口语义统一：容器内监听 29530（由 milvus-user.yaml 覆盖默认 19530），
+    # 宿主机映射也是 29530。这样 .env 里 MILVUS_PORT=29530 在以下三种场景都通：
+    #   1) 同 docker network 内的容器（如 docker-ragflow-qh）：ragflow-milvus:29530
+    #   2) 宿主机本地调试（python 进程跑在宿主机）：localhost:29530
+    #   3) 远程客户端通过服务器 IP 访问：<server-ip>:29530
     ports:
-      - "${MILVUS_PORT:-29530}:19530"
+      - "${MILVUS_PORT:-29530}:29530"
       - "${MILVUS_MONITOR_PORT:-29090}:9090"
     volumes:
       - ${DATA_DIR:-./data}/milvus:/var/lib/milvus
+      # user.yaml 的优先级高于内置 milvus.yaml，仅覆盖 proxy.port，其余配置保持镜像默认。
+      - ./milvus-user.yaml:/milvus/configs/user.yaml:ro
     environment:
       - ETCD_ENDPOINTS=ragflow-milvus-etcd:2379
       - MINIO_ADDRESS=ragflow-milvus-minio:9000
