@@ -148,6 +148,7 @@ async def milvus_sync():
     total_all = success_all = failed_all = 0
     skipped_all = skipped_kg_all = skipped_empty_all = skipped_other_all = 0
     dropped_legacy_all = []
+    created_indexes_all: dict = {}
     tenant_results = []
 
     for tid in tenant_ids:
@@ -173,6 +174,8 @@ async def milvus_sync():
         skipped_empty_all += br.get("empty", 0)
         skipped_other_all += br.get("other", 0)
         dropped_legacy_all.extend(result.get("dropped_legacy_collections") or [])
+        for col, fields in (result.get("created_scalar_indexes") or {}).items():
+            created_indexes_all[col] = fields
         tenant_results.append({
             "tenant_id": tid,
             **result,
@@ -197,6 +200,7 @@ async def milvus_sync():
         "failed": failed_all,
         "duration": overall_duration,
         "dropped_legacy_collections": dropped_legacy_all,
+        "created_scalar_indexes": created_indexes_all,
     }
 
     if failed_all > 0:

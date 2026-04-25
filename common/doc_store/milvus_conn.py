@@ -170,8 +170,11 @@ class MilvusConnection:
             }
             collection.create_index("vector", vector_index_params)
 
-            # Scalar index for kb_id
-            collection.create_index("kb_id", {"index_type": "Trie"})
+            # 标量索引：所有用于过滤的字段都要建，避免 HNSW 过滤退化
+            # kb_id / doc_id：VARCHAR 等值查询（==、in），用 INVERTED（Milvus 2.4+ 通用首选）
+            # tag_kwd：ARRAY<VARCHAR>，array_contains_any 过滤同样需要 INVERTED
+            for field, params in self._scalar_index_params().items():
+                collection.create_index(field, params)
 
             logger.info(f"Created collection {collection_name} with vector dimension {vector_dim}")
             return collection
@@ -179,6 +182,57 @@ class MilvusConnection:
         except Exception as e:
             logger.error(f"Failed to ensure collection {collection_name}: {e}", exc_info=True)
             return None
+
+    @staticmethod
+    def _scalar_index_params() -> Dict[str, Dict]:
+        """需要建标量索引的字段及参数。集中定义，新建/补建共用同一份配置。"""
+        return {
+            "kb_id":   {"index_type": "INVERTED"},
+            "doc_id":  {"index_type": "INVERTED"},
+            "tag_kwd": {"index_type": "INVERTED"},
+        }
+
+    def ensure_scalar_indexes(self, tenant_id: str) -> Dict[str, List[str]]:
+        """
+        给本租户已有的所有 collection 补建 kb_id / doc_id / tag_kwd 标量索引。
+        - 幂等：已存在的索引会被 has_index 跳过
+        - 非破坏：每个 collection 处理时短暂 release，建完自动 reload
+        - 返回 {collection_name: [本次新建的字段]}，空 dict 表示全已存在或无 collection
+        """
+        if not self.enabled:
+            return {}
+
+        target = self._scalar_index_params()
+        result: Dict[str, List[str]] = {}
+
+        for name in self._list_tenant_collections(tenant_id):
+            try:
+                collection = Collection(name, using=self.alias)
+                # 已建过的字段直接跳过（pymilvus 重复建会抛 IndexAlreadyExist）
+                existing = {idx.field_name for idx in collection.indexes}
+                todo = [f for f in target if f not in existing]
+                if not todo:
+                    logger.debug(f"[ensure_scalar_indexes] {name}: all scalar indexes present, skip")
+                    continue
+
+                # 建索引前必须 release，否则部分 Milvus 版本会拒绝
+                try:
+                    collection.release()
+                except Exception:
+                    pass
+
+                for field in todo:
+                    collection.create_index(field, target[field])
+                    logger.info(
+                        f"[ensure_scalar_indexes] {name}.{field} → {target[field]['index_type']}"
+                    )
+
+                collection.load()
+                result[name] = todo
+            except Exception as e:
+                logger.error(f"[ensure_scalar_indexes] {name} failed: {e}", exc_info=True)
+
+        return result
 
     def insert(self, tenant_id: str, chunks: List[Dict]) -> bool:
         """

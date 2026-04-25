@@ -71,7 +71,8 @@ def sync_chunks_to_milvus(
     _empty_result = {"total": 0, "success": 0, "skipped": 0,
                      "skipped_breakdown": {"kg": 0, "empty": 0, "other": 0},
                      "failed": 0, "duration": 0,
-                     "dropped_legacy_collections": []}
+                     "dropped_legacy_collections": [],
+                     "created_scalar_indexes": {}}
 
     if not settings.milvusConn or not settings.milvusConn.enabled:
         _log("Milvus is not enabled (milvusConn missing or enabled=False), sync aborted", "ERROR")
@@ -114,6 +115,21 @@ def sync_chunks_to_milvus(
         return dict(_empty_result)
     _log(f"[ES] Index '{es_index}' exists: OK")
 
+    # ── 标量索引补建（幂等，已存在则跳过；无 collection 时返回空） ─────
+    # 写入端是补建标量索引最合理的入口：每次同步前先确保 kb_id/doc_id/tag_kwd
+    # 已建好 INVERTED 索引，避免 Java 检索端用 `kb_id in [...] and doc_id in [...]`
+    # 这种过滤表达式时退化成 brute-force pre-filter。
+    created_indexes: dict = {}
+    try:
+        created_indexes = settings.milvusConn.ensure_scalar_indexes(tenant_id) or {}
+        if created_indexes:
+            for col, fields in created_indexes.items():
+                _log(f"[INDEX] {col}: created scalar index on {fields}")
+        else:
+            _log(f"[INDEX] tenant={tenant_id}: scalar indexes already present (or no collection yet)")
+    except Exception as ie:
+        _log(f"[INDEX] ensure_scalar_indexes failed (non-fatal): {ie}", "WARNING")
+
     # ── 构建查询 ──────────────────────────────────────────────
     query_filters = []
     if kb_ids:
@@ -149,6 +165,7 @@ def sync_chunks_to_milvus(
             r = dict(_empty_result)
             r["duration"] = round(time.time() - start_time, 2)
             r["dropped_legacy_collections"] = _run_legacy_cleanup()
+            r["created_scalar_indexes"] = created_indexes
             return r
 
         batch_num = 0
@@ -297,6 +314,7 @@ def sync_chunks_to_milvus(
         "failed": failed,
         "duration": duration,
         "dropped_legacy_collections": dropped_legacy,
+        "created_scalar_indexes": created_indexes,
     }
 
 
@@ -356,6 +374,11 @@ if __name__ == "__main__":
     parser.add_argument("--doc-ids", nargs="*", help="Optional list of document IDs to sync")
     parser.add_argument("--batch-size", type=int, default=100, help="Batch size for sync, default 100")
     parser.add_argument("--delay", type=float, default=0.1, help="Delay between batches in seconds, default 0.1")
+    parser.add_argument(
+        "--ensure-indexes",
+        action="store_true",
+        help="Only backfill scalar indexes (kb_id/doc_id/tag_kwd) on existing collections, skip data sync"
+    )
 
     args = parser.parse_args()
 
@@ -372,6 +395,26 @@ if __name__ == "__main__":
         if not tenant_ids:
             _log("No ragflow_* indices found in ES, nothing to sync.", "WARNING")
             sys.exit(0)
+
+    # ── 仅补建标量索引模式（不写数据） ─────────────────────────
+    if args.ensure_indexes:
+        _log(f"[PLAN] Backfill scalar indexes on {len(tenant_ids)} tenant(s)")
+        if not settings.milvusConn or not settings.milvusConn.enabled:
+            _log("Milvus is not enabled, abort", "ERROR")
+            sys.exit(1)
+
+        total_built = 0
+        for i, tid in enumerate(tenant_ids, 1):
+            _log(f"\n[TENANT {i}/{len(tenant_ids)}] {tid}")
+            built = settings.milvusConn.ensure_scalar_indexes(tid) or {}
+            for col, fields in built.items():
+                _log(f"  [INDEX] {col}: created {fields}")
+                total_built += len(fields)
+            if not built:
+                _log(f"  [INDEX] tenant={tid}: no new indexes (already present or no collections)")
+
+        _log(f"\n[DONE] backfill complete, total new indexes: {total_built}")
+        sys.exit(0)
 
     _log(f"[PLAN] Will sync {len(tenant_ids)} tenant(s), batch_size={args.batch_size}, delay={args.delay}s")
 
