@@ -53,6 +53,7 @@ func NewKnowledgebaseService() *KnowledgebaseService {
 type CreateKBRequest struct {
 	Name         string                 `json:"name" binding:"required"`
 	ParserID     *string                `json:"parser_id,omitempty"`
+	TagID        *string                `json:"tag_id,omitempty"`
 	Description  *string                `json:"description,omitempty"`
 	Language     *string                `json:"language,omitempty"`
 	Permission   *string                `json:"permission,omitempty"`
@@ -71,6 +72,7 @@ type UpdateKBRequest struct {
 	Name         string                 `json:"name" binding:"required"`
 	Description  *string                `json:"description"`
 	ParserID     string                 `json:"parser_id" binding:"required"`
+	TagID        *string                `json:"tag_id,omitempty"`
 	Permission   *string                `json:"permission,omitempty"`
 	Language     *string                `json:"language,omitempty"`
 	Avatar       *string                `json:"avatar,omitempty"`
@@ -92,6 +94,7 @@ type ListKbsRequest struct {
 	Page     *int      `json:"page,omitempty"`
 	PageSize *int      `json:"page_size,omitempty"`
 	ParserID *string   `json:"parser_id,omitempty"`
+	TagIDs   *[]string `json:"tag_ids,omitempty"`
 	Orderby  *string   `json:"orderby,omitempty"`
 	Desc     *bool     `json:"desc,omitempty"`
 	OwnerIDs *[]string `json:"owner_ids,omitempty"`
@@ -177,6 +180,10 @@ func (s *KnowledgebaseService) CreateKB(req *CreateKBRequest, tenantID string) (
 	if req.Avatar != nil {
 		kb.Avatar = req.Avatar
 	}
+	if req.TagID != nil && strings.TrimSpace(*req.TagID) != "" {
+		tagID := strings.TrimSpace(*req.TagID)
+		kb.TagID = &tagID
+	}
 
 	// Create in database
 	if err := s.kbDAO.Create(kb); err != nil {
@@ -247,6 +254,14 @@ func (s *KnowledgebaseService) UpdateKB(req *UpdateKBRequest, userID string) (ma
 	}
 	if req.Avatar != nil {
 		updates["avatar"] = *req.Avatar
+	}
+	if req.TagID != nil {
+		trimmed := strings.TrimSpace(*req.TagID)
+		if trimmed == "" {
+			updates["tag_id"] = nil
+		} else {
+			updates["tag_id"] = trimmed
+		}
 	}
 	if req.Pagerank != nil {
 		updates["pagerank"] = *req.Pagerank
@@ -328,14 +343,14 @@ func (s *KnowledgebaseService) GetDetail(kbID, userID string) (*model.Knowledgeb
 
 // ListKbs lists knowledge bases with pagination and filtering
 // This matches the Python list endpoint in kb_app.py
-func (s *KnowledgebaseService) ListKbs(keywords string, page int, pageSize int, parserID string, orderby string, desc bool, ownerIDs []string, userID string) (*ListKbsResponse, common.ErrorCode, error) {
+func (s *KnowledgebaseService) ListKbs(keywords string, page int, pageSize int, parserID string, tagIDs []string, orderby string, desc bool, ownerIDs []string, userID string) (*ListKbsResponse, common.ErrorCode, error) {
 	var kbs []*model.KnowledgebaseListItem
 	var total int64
 	var err error
 
 	if len(ownerIDs) > 0 {
 		// List by owner IDs
-		kbs, total, err = s.kbDAO.GetByTenantIDs(ownerIDs, userID, page, pageSize, orderby, desc, keywords, parserID)
+		kbs, total, err = s.kbDAO.GetByTenantIDs(ownerIDs, userID, page, pageSize, orderby, desc, keywords, parserID, tagIDs)
 	} else {
 		// Get tenant IDs for user
 		tenantIDs, err := s.userTenantDAO.GetTenantIDsByUserID(userID)
@@ -343,7 +358,7 @@ func (s *KnowledgebaseService) ListKbs(keywords string, page int, pageSize int, 
 			return nil, common.CodeServerError, err
 		}
 
-		kbs, total, err = s.kbDAO.GetByTenantIDs(tenantIDs, userID, page, pageSize, orderby, desc, keywords, parserID)
+		kbs, total, err = s.kbDAO.GetByTenantIDs(tenantIDs, userID, page, pageSize, orderby, desc, keywords, parserID, tagIDs)
 	}
 
 	if err != nil {
@@ -365,6 +380,7 @@ func (s *KnowledgebaseService) ListKbs(keywords string, page int, pageSize int, 
 			"token_num":     kb.TokenNum,
 			"chunk_num":     kb.ChunkNum,
 			"parser_id":     kb.ParserID,
+			"tag_id":        kb.TagID,
 			"embd_id":       kb.EmbdID,
 			"nickname":      kb.Nickname,
 			"tenant_avatar": kb.TenantAvatar,

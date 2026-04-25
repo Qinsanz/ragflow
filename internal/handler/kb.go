@@ -271,6 +271,23 @@ func (h *KnowledgebaseHandler) ListKbs(c *gin.Context) {
 		parserID = queryParserID
 	}
 
+	tagIDs := make([]string, 0)
+	if req.TagIDs != nil {
+		for _, id := range *req.TagIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				tagIDs = append(tagIDs, trimmed)
+			}
+		}
+	} else if queryTagIDs := c.Query("tag_ids"); queryTagIDs != "" {
+		for _, id := range strings.Split(queryTagIDs, ",") {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				tagIDs = append(tagIDs, trimmed)
+			}
+		}
+	}
+
 	orderby := "update_time"
 	if req.Orderby != nil {
 		orderby = *req.Orderby
@@ -290,7 +307,7 @@ func (h *KnowledgebaseHandler) ListKbs(c *gin.Context) {
 		ownerIDs = *req.OwnerIDs
 	}
 
-	result, code, err := h.kbService.ListKbs(keywords, page, pageSize, parserID, orderby, desc, ownerIDs, user.ID)
+	result, code, err := h.kbService.ListKbs(keywords, page, pageSize, parserID, tagIDs, orderby, desc, ownerIDs, user.ID)
 	if err != nil {
 		jsonError(c, code, err.Error())
 		return

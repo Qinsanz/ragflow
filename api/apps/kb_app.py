@@ -238,34 +238,51 @@ def detail():
 @manager.route('/list', methods=['POST'])  # noqa: F821
 @login_required
 async def list_kbs():
-    args = request.args
-    keywords = args.get("keywords", "")
-    page_number = int(args.get("page", 0))
-    items_per_page = int(args.get("page_size", 0))
-    parser_id = args.get("parser_id")
-    orderby = args.get("orderby", "create_time")
-    if args.get("desc", "true").lower() == "false":
-        desc = False
-    else:
-        desc = True
-
     req = await get_request_json()
+    args = request.args
+
+    # Body first, query string fallback (same behavior as Go kb/list handler).
+    keywords = req.get("keywords", args.get("keywords", ""))
+    page_number = int(req.get("page", args.get("page", 0)) or 0)
+    items_per_page = int(req.get("page_size", args.get("page_size", 0)) or 0)
+    parser_id = req.get("parser_id", args.get("parser_id"))
+    orderby = req.get("orderby", args.get("orderby", "create_time"))
+
+    desc_raw = req.get("desc", args.get("desc", "true"))
+    if isinstance(desc_raw, bool):
+        desc = desc_raw
+    else:
+        desc = str(desc_raw).lower() != "false"
+
+    tag_ids = req.get("tag_ids", [])
+    if isinstance(tag_ids, str):
+        tag_ids = [tag_id.strip() for tag_id in tag_ids.split(",") if tag_id.strip()]
+    elif isinstance(tag_ids, list):
+        tag_ids = [str(tag_id).strip() for tag_id in tag_ids if str(tag_id).strip()]
+    else:
+        tag_ids = []
+
     owner_ids = req.get("owner_ids", [])
     try:
+        # 标签筛选场景按业务要求返回全部匹配项，不受分页参数影响
+        ignore_pagination = len(tag_ids) > 0
+        query_page = 0 if ignore_pagination else page_number
+        query_page_size = 0 if ignore_pagination else items_per_page
+
         if not owner_ids:
             tenants = TenantService.get_joined_tenants_by_user_id(current_user.id)
             tenants = [m["tenant_id"] for m in tenants]
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
-                tenants, current_user.id, page_number,
-                items_per_page, orderby, desc, keywords, parser_id)
+                tenants, current_user.id, query_page,
+                query_page_size, orderby, desc, keywords, parser_id, tag_ids)
         else:
             tenants = owner_ids
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, 0,
-                0, orderby, desc, keywords, parser_id)
+                0, orderby, desc, keywords, parser_id, tag_ids)
             kbs = [kb for kb in kbs if kb["tenant_id"] in tenants]
             total = len(kbs)
-            if page_number and items_per_page:
+            if not ignore_pagination and page_number and items_per_page:
                 kbs = kbs[(page_number-1)*items_per_page:page_number*items_per_page]
         return get_json_result(data={"kbs": kbs, "total": total})
     except Exception as e:
