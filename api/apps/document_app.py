@@ -49,6 +49,67 @@ from api.utils.web_utils import CONTENT_TYPE_MAP, apply_safe_file_response_heade
 from deepdoc.parser.html_parser import RAGFlowHtmlParser
 from rag.nlp import search, rag_tokenizer
 from common import settings
+from common.doc_store.doc_store_base import OrderByExpr
+
+
+def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str) -> set[str]:
+    """Collect distinct document IDs that have at least one chunk with the given tag_kwd."""
+    idx_nm = search.index_name(tenant_id)
+    if not settings.docStoreConn.index_exist(idx_nm, kb_id):
+        return set()
+    safe_tag = (tag or "").strip()
+    if not safe_tag:
+        return set()
+    doc_ids: set[str] = set()
+    batch = 2000
+    offset = 0
+    order_by = OrderByExpr()
+    cond = {"tag_kwd": [safe_tag]}
+    while True:
+        res = settings.docStoreConn.search(
+            ["doc_id"],
+            [],
+            cond,
+            [],
+            order_by,
+            offset,
+            batch,
+            idx_nm,
+            [kb_id],
+        )
+        total = settings.docStoreConn.get_total(res)
+        fields_map = settings.docStoreConn.get_fields(res, ["doc_id"])
+        for _chunk_id, m in fields_map.items():
+            did = m.get("doc_id")
+            if not did:
+                continue
+            if isinstance(did, list):
+                for x in did:
+                    if x:
+                        doc_ids.add(str(x))
+            else:
+                doc_ids.add(str(did))
+        if not fields_map:
+            break
+        offset += batch
+        if offset >= total:
+            break
+    return doc_ids
+
+
+def _collect_doc_ids_for_tags(tenant_id: str, kb_id: str, tags: list) -> set[str]:
+    """Union of documents matching any of the given tags (OR)."""
+    out: set[str] = set()
+    seen: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            continue
+        t = raw.strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out |= _doc_ids_from_docstore_for_tag(tenant_id, kb_id, t)
+    return out
 
 
 def _is_safe_download_filename(name: str) -> bool:
@@ -614,6 +675,59 @@ async def rm():
         return get_json_result(data=False, message=errors, code=RetCode.SERVER_ERROR)
 
     return get_json_result(data=True)
+
+
+@manager.route("/rm_by_tags", methods=["POST"])  # noqa: F821
+@login_required
+async def rm_by_tags():
+    """Delete documents whose chunks carry any of the given tag_kwd values. Optional dry_run for counts only."""
+    req = await get_request_json()
+    kb_id = req.get("kb_id")
+    tags = req.get("tags")
+    dry_run = bool(req.get("dry_run", False))
+    if not kb_id:
+        return get_json_result(data=False, message='Lack of "KB ID"', code=RetCode.ARGUMENT_ERROR)
+    if not isinstance(tags, list) or not tags:
+        return get_json_result(data=False, message="tags must be a non-empty list.", code=RetCode.ARGUMENT_ERROR)
+    if not KnowledgebaseService.accessible(kb_id, current_user.id):
+        return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+    e, kb = KnowledgebaseService.get_by_id(kb_id)
+    if not e:
+        return get_json_result(data=False, message="Dataset not found.", code=RetCode.ARGUMENT_ERROR)
+
+    tenant_id = kb.tenant_id
+    raw_doc_ids = _collect_doc_ids_for_tags(tenant_id, kb_id, tags)
+    running_skipped = 0
+    auth_skipped = 0
+    to_delete: list[str] = []
+    for doc_id in raw_doc_ids:
+        if not DocumentService.accessible4deletion(doc_id, current_user.id):
+            auth_skipped += 1
+            continue
+        e2, doc = DocumentService.get_by_id(doc_id)
+        if not e2:
+            continue
+        if str(doc.run) == TaskStatus.RUNNING.value:
+            running_skipped += 1
+            continue
+        to_delete.append(doc_id)
+
+    payload = {
+        "matched_doc_count": len(raw_doc_ids),
+        "deletable_count": len(to_delete),
+        "running_skipped": running_skipped,
+        "auth_skipped": auth_skipped,
+    }
+    if dry_run:
+        return get_json_result(data=payload)
+
+    if not to_delete:
+        return get_json_result(data={**payload, "deleted": 0})
+
+    errors = await thread_pool_exec(FileService.delete_docs, to_delete, current_user.id)
+    if errors:
+        return get_json_result(data=payload, message=errors, code=RetCode.SERVER_ERROR)
+    return get_json_result(data={**payload, "deleted": len(to_delete)})
 
 
 @manager.route("/run", methods=["POST"])  # noqa: F821
