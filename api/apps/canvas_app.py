@@ -316,6 +316,16 @@ async def rerun():
 
     if settings.docStoreConn.index_exist(search.index_name(current_user.id), doc["kb_id"]):
         settings.docStoreConn.delete({"doc_id": doc["id"]}, search.index_name(current_user.id), doc["kb_id"])
+        # 同步删除 Milvus 旧向量，避免 workflow 重跑后产生孤儿。
+        # 主流程是 rerun 工作流，Milvus 异常不应阻断；catch + warn，由对账接口兜底。
+        if settings.milvusConn and settings.milvusConn.enabled:
+            try:
+                settings.milvusConn.delete_by_doc_id(current_user.id, doc["id"])
+            except Exception as e:
+                logging.warning(
+                    f"Failed to delete doc from Milvus on rerun (doc={doc['id']}): {e}",
+                    exc_info=True,
+                )
     doc["progress_msg"] = ""
     doc["chunk_num"] = 0
     doc["token_num"] = 0

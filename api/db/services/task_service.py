@@ -452,6 +452,20 @@ def queue_tasks(doc: dict, bucket: str, name: str, priority: int):
         if pre_chunk_ids:
             settings.docStoreConn.delete({"id": pre_chunk_ids}, search.index_name(chunking_config["tenant_id"]),
                                          chunking_config["kb_id"])
+            # 同步删除 Milvus 中的旧 chunks，避免重新解析后产生孤儿向量。
+            # 主流程是 ES 清理 + 重新解析，Milvus 异常不应阻断；与 document_service.remove_document
+            # 的处理方式一致：catch + warn，由对账接口（/api/v1/milvus/verify）兜底发现。
+            if settings.milvusConn and settings.milvusConn.enabled:
+                try:
+                    settings.milvusConn.delete_by_chunk_ids(
+                        chunking_config["tenant_id"], pre_chunk_ids
+                    )
+                except Exception as e:
+                    logging.warning(
+                        f"Failed to delete pre chunks from Milvus (doc={doc['id']}, "
+                        f"n={len(pre_chunk_ids)}): {e}",
+                        exc_info=True,
+                    )
     DocumentService.update_by_id(doc["id"], {"chunk_num": ck_num})
 
     bulk_insert_into_db(Task, parse_task_array, True)
