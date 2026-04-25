@@ -113,6 +113,7 @@ type Knowledgebase struct {
 	VectorSimilarityWeight float64    `gorm:"column:vector_similarity_weight;default:0.3;index" json:"vector_similarity_weight"`
 	ParserID               string     `gorm:"column:parser_id;size:32;not null;default:naive;index" json:"parser_id"`
 	PipelineID             *string    `gorm:"column:pipeline_id;size:32;index" json:"pipeline_id,omitempty"`
+	TagID                  *string    `gorm:"column:tag_id;size:32;index" json:"tag_id,omitempty"`
 	ParserConfig           JSONMap    `gorm:"column:parser_config;type:json" json:"parser_config"`
 	Pagerank               int64      `gorm:"column:pagerank;default:0" json:"pagerank"`
 	GraphragTaskID         *string    `gorm:"column:graphrag_task_id;size:32;index" json:"graphrag_task_id,omitempty"`
@@ -161,6 +162,9 @@ func (kb *Knowledgebase) ToMap() map[string]interface{} {
 	}
 	if kb.PipelineID != nil {
 		result["pipeline_id"] = *kb.PipelineID
+	}
+	if kb.TagID != nil {
+		result["tag_id"] = *kb.TagID
 	}
 	if kb.GraphragTaskID != nil {
 		result["graphrag_task_id"] = *kb.GraphragTaskID
@@ -230,6 +234,7 @@ type KnowledgebaseListItem struct {
 	TokenNum     int64   `json:"token_num"`
 	ChunkNum     int64   `json:"chunk_num"`
 	ParserID     string  `json:"parser_id"`
+	TagID        *string `json:"tag_id,omitempty"`
 	EmbdID       string  `json:"embd_id"`
 	Nickname     string  `json:"nickname"`
 	TenantAvatar *string `json:"tenant_avatar,omitempty"`

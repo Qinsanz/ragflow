@@ -136,7 +136,7 @@ class KnowledgebaseService(CommonService):
     def get_by_tenant_ids(cls, joined_tenant_ids, user_id,
                           page_number, items_per_page,
                           orderby, desc, keywords,
-                          parser_id=None
+                          parser_id=None, tag_ids=None
                           ):
         # Get knowledge bases by tenant IDs with pagination and filtering
         # Args:
@@ -162,9 +162,11 @@ class KnowledgebaseService(CommonService):
             cls.model.token_num,
             cls.model.chunk_num,
             cls.model.parser_id,
+            cls.model.tag_id,
             cls.model.embd_id,
             User.nickname,
             User.avatar.alias('tenant_avatar'),
+            cls.model.create_time,
             cls.model.update_time
         ]
         if keywords:
@@ -184,6 +186,8 @@ class KnowledgebaseService(CommonService):
             )
         if parser_id:
             kbs = kbs.where(cls.model.parser_id == parser_id)
+        if tag_ids:
+            kbs = kbs.where(cls.model.tag_id.in_(tag_ids))
         if desc:
             kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
         else:
@@ -433,7 +437,7 @@ class KnowledgebaseService(CommonService):
     @classmethod
     @DB.connection_context()
     def get_list(cls, joined_tenant_ids, user_id,
-                 page_number, items_per_page, orderby, desc, id, name):
+                 page_number, items_per_page, orderby, desc, id, name, tag_ids=None):
         # Get list of knowledge bases with filtering and pagination
         # Args:
         #     joined_tenant_ids: List of tenant IDs
@@ -452,6 +456,8 @@ class KnowledgebaseService(CommonService):
             kbs = kbs.where(cls.model.id == id)
         if name:
             kbs = kbs.where(cls.model.name == name)
+        if tag_ids:
+            kbs = kbs.where(cls.model.tag_id.in_(tag_ids))
         kbs = kbs.where(
             ((cls.model.tenant_id.in_(joined_tenant_ids) & (cls.model.permission ==
                                                             TenantPermission.TEAM.value)) | (

@@ -520,6 +520,7 @@ def list_datasets(tenant_id):
             args["desc"],
             kb_id,
             name,
+            [tag_id.strip() for tag_id in (args.get("tag_ids") or "").split(",") if tag_id.strip()],
         )
 
         parsing_status_map = {}
