@@ -32,6 +32,31 @@ logger = logging.getLogger(__name__)
 _VEC_PREVIEW = 8
 
 
+def _to_native(v):
+    """Recursively coerce protobuf containers (e.g. google._upb._message.RepeatedScalarContainer)
+    and other non-JSON-friendly types into native Python primitives.
+
+    Why: pymilvus returns row values backed by protobuf objects. They pass `isinstance(list)` checks
+    in some cases but Pydantic/jsonify cannot serialize them, raising
+    `PydanticSerializationError(Unable to serialize unknown type: RepeatedScalarContainer)`.
+    """
+    if v is None or isinstance(v, (str, bytes, bool, int, float)):
+        return v
+    if isinstance(v, dict):
+        return {str(k): _to_native(x) for k, x in v.items()}
+    # numpy scalar (np.float32 / np.int64 etc.): not a `float` subclass on every
+    # numpy version, so isinstance() above can miss them. .item() returns a native primitive.
+    if hasattr(v, "item") and not hasattr(v, "__len__"):
+        try:
+            return v.item()
+        except Exception:
+            pass
+    try:
+        return [_to_native(x) for x in v]
+    except TypeError:
+        return v
+
+
 @manager.route("/milvus/sync", methods=["POST"])  # noqa: F821
 @login_required
 async def milvus_sync():
@@ -77,6 +102,12 @@ async def milvus_sync():
     doc_ids = req.get("doc_ids") or None
     batch_size = int(req.get("batch_size", 100))
     delay = float(req.get("delay", 0.1))
+    explicit_tenant_id = req.get("tenant_id")
+
+    # tenant_ids: 本次需要同步的所有 tenant
+    # tenant_kb_filter: 当不同 tenant 拥有的 kb_ids 不同时，按 tenant 拆分 kb 列表；
+    #                   None 表示所有 tenant 都共用同一份 kb_ids（来自请求体）
+    tenant_kb_filter = None
 
     if all_tenants:
         if not getattr(current_user, "is_superuser", False):
@@ -91,24 +122,43 @@ async def milvus_sync():
                 message="No ragflow_* indices found in Elasticsearch"
             )
         logger.info(f"[milvus_sync] all_tenants mode, found {len(tenant_ids)} tenant(s): {tenant_ids}")
+    elif kb_ids and not explicit_tenant_id:
+        # 只传 kb_ids、没传 tenant_id → 反查每个 KB 的 tenant，按 tenant 分组刷新
+        from api.db.services.knowledgebase_service import KnowledgebaseService
+        kbs = list(KnowledgebaseService.get_by_ids(kb_ids))
+        found = {kb.id: kb.tenant_id for kb in kbs}
+        missing = [k for k in kb_ids if k not in found]
+        if missing:
+            return get_json_result(
+                code=RetCode.NOT_FOUND,
+                message=f"unknown kb_ids: {missing}"
+            )
+        tenant_kb_filter = {}
+        for kid, tid in found.items():
+            tenant_kb_filter.setdefault(tid, []).append(kid)
+        tenant_ids = list(tenant_kb_filter.keys())
+        logger.info(f"[milvus_sync] kb-driven mode: resolved {len(kb_ids)} kb_ids to "
+                    f"{len(tenant_ids)} tenant(s): {tenant_kb_filter}")
     else:
-        tid = req.get("tenant_id") or current_user.id
+        tid = explicit_tenant_id or current_user.id
         tenant_ids = [tid]
         logger.info(f"[milvus_sync] single tenant mode: {tid}")
 
     t0 = time.time()
     total_all = success_all = failed_all = 0
     skipped_all = skipped_kg_all = skipped_empty_all = skipped_other_all = 0
+    dropped_legacy_all = []
     tenant_results = []
 
     for tid in tenant_ids:
-        logger.info(f"[milvus_sync] syncing tenant={tid}, kb_ids={kb_ids}, doc_ids={doc_ids}, "
+        effective_kb_ids = tenant_kb_filter[tid] if tenant_kb_filter else kb_ids
+        logger.info(f"[milvus_sync] syncing tenant={tid}, kb_ids={effective_kb_ids}, doc_ids={doc_ids}, "
                     f"batch_size={batch_size}, delay={delay}")
         result = await asyncio.get_event_loop().run_in_executor(
             None,
-            lambda _tid=tid: sync_chunks_to_milvus(
+            lambda _tid=tid, _kbs=effective_kb_ids: sync_chunks_to_milvus(
                 tenant_id=_tid,
-                kb_ids=kb_ids,
+                kb_ids=_kbs,
                 doc_ids=doc_ids,
                 batch_size=batch_size,
                 delay=delay,
@@ -122,6 +172,7 @@ async def milvus_sync():
         skipped_kg_all += br.get("kg", 0)
         skipped_empty_all += br.get("empty", 0)
         skipped_other_all += br.get("other", 0)
+        dropped_legacy_all.extend(result.get("dropped_legacy_collections") or [])
         tenant_results.append({
             "tenant_id": tid,
             **result,
@@ -145,6 +196,7 @@ async def milvus_sync():
         },
         "failed": failed_all,
         "duration": overall_duration,
+        "dropped_legacy_collections": dropped_legacy_all,
     }
 
     if failed_all > 0:
@@ -305,8 +357,8 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
                 output_fields=["chunk_id", "kb_id", "doc_id", "tag_kwd", "vector"],
                 limit=16384,
             )
-            # Convert Milvus Row objects to native dict to avoid protobuf serialization issues
-            rows = [r.to_dict() if hasattr(r, "to_dict") else r for r in rows]
+            # Convert Milvus rows (and their protobuf values) into native Python primitives
+            rows = [_to_native(r.to_dict() if hasattr(r, "to_dict") else r) for r in rows]
         except Exception as e:
             logger.error(f"[milvus_verify] query collection {cname} failed: {e}", exc_info=True)
             out["per_collection"][cname] = {"count": 0, "error": str(e)}
@@ -319,14 +371,14 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
 
         if rows and not first_sample_set:
             r0 = rows[0]
-            vec = list(r0.get("vector", []))
+            vec = r0.get("vector") or []
             preview, dim, norm, nz = _vec_stats(vec)
             sample = {
                 "collection": cname,
                 "chunk_id": r0.get("chunk_id"),
                 "kb_id": r0.get("kb_id"),
                 "doc_id": r0.get("doc_id"),
-                "tag_kwd": list(r0.get("tag_kwd", [])) if hasattr(r0.get("tag_kwd"), '__iter__') and not isinstance(r0.get("tag_kwd"), (str, bytes)) else r0.get("tag_kwd"),
+                "tag_kwd": r0.get("tag_kwd"),
                 "vec_dim": dim,
                 "vec_norm": norm,
                 "vec_non_zero": nz,
@@ -376,10 +428,10 @@ def _compare_same_id_vector(es_info: dict, milvus_info: dict, tenant_id: str, in
             esc = pick.replace('"', '\\"')
             rows = col.query(expr=f'chunk_id == "{esc}"',
                              output_fields=["chunk_id", "vector"], limit=2)
-            # Convert Milvus Row objects to native dict
-            rows = [r.to_dict() if hasattr(r, "to_dict") else r for r in rows]
+            # Convert Milvus rows (and their protobuf values) into native Python primitives
+            rows = [_to_native(r.to_dict() if hasattr(r, "to_dict") else r) for r in rows]
             if rows:
-                mv = list(rows[0].get("vector", []))
+                mv = rows[0].get("vector") or []
                 mv_prev, _, mv_norm, _ = _vec_stats(mv)
                 cmp["milvus_vec_preview"] = mv_prev
                 cmp["preview_equal"] = (es_prev == mv_prev)

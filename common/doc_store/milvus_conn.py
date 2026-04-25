@@ -352,6 +352,51 @@ class MilvusConnection:
         expr = f'kb_id == "{self._escape_string(kb_id)}"'
         return self._delete_by_expr(tenant_id, expr, f"delete_by_kb_id(kb_id={kb_id})")
 
+    def cleanup_empty_legacy_collections(self, tenant_id: str) -> List[str]:
+        """
+        Drop the bare `{prefix}{tenant_id}` collections (no `_d{dim}` suffix) when empty.
+
+        Why: older deployments wrote chunks straight into `{prefix}{tenant_id}`. After the
+        per-dim split into `{prefix}{tenant_id}_d{dim}`, those base collections are
+        stranded — they show up in verify output and confuse diff status. We only drop
+        them when `num_entities == 0`; non-empty ones are kept and warned about, since
+        they may hold real legacy data that needs migration first.
+
+        Returns: list of collection names actually dropped.
+        """
+        if not self.enabled:
+            return []
+        dropped: List[str] = []
+        prefixes = self._get_tenant_prefixes(tenant_id)
+        try:
+            all_cols = utility.list_collections(using=self.alias)
+        except Exception as e:
+            logger.error(f"cleanup_empty_legacy_collections: list_collections failed: {e}", exc_info=True)
+            return []
+        for name in all_cols:
+            # Only the bare `{prefix}{tenant_id}` matches; `_d{dim}` variants are skipped.
+            if name not in prefixes:
+                continue
+            try:
+                col = Collection(name, using=self.alias)
+                try:
+                    col.flush()
+                except Exception:
+                    pass
+                count = col.num_entities
+                if count == 0:
+                    utility.drop_collection(name, using=self.alias)
+                    dropped.append(name)
+                    logger.info(f"[cleanup] dropped empty legacy collection: {name}")
+                else:
+                    logger.warning(
+                        f"[cleanup] kept legacy collection {name}: has {count} entities — "
+                        f"manual migration required before it can be dropped"
+                    )
+            except Exception as e:
+                logger.error(f"[cleanup] failed on {name}: {e}", exc_info=True)
+        return dropped
+
     def drop_collection(self, tenant_id: str) -> bool:
         """
         Drop ALL Milvus collections belonging to this tenant (all dims + legacy).

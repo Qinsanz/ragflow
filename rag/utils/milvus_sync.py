@@ -15,6 +15,7 @@
 #
 
 import logging
+import re
 import sys
 import time
 from collections import defaultdict
@@ -69,7 +70,8 @@ def sync_chunks_to_milvus(
     # ── 前置检查 ──────────────────────────────────────────────
     _empty_result = {"total": 0, "success": 0, "skipped": 0,
                      "skipped_breakdown": {"kg": 0, "empty": 0, "other": 0},
-                     "failed": 0, "duration": 0}
+                     "failed": 0, "duration": 0,
+                     "dropped_legacy_collections": []}
 
     if not settings.milvusConn or not settings.milvusConn.enabled:
         _log("Milvus is not enabled (milvusConn missing or enabled=False), sync aborted", "ERROR")
@@ -93,12 +95,23 @@ def sync_chunks_to_milvus(
     skipped_empty = 0
     skipped_other = 0
 
+    def _run_legacy_cleanup() -> List[str]:
+        """Drop empty legacy collections for this tenant. Always safe to call."""
+        try:
+            res = settings.milvusConn.cleanup_empty_legacy_collections(tenant_id) or []
+            if res:
+                _log(f"[CLEANUP] tenant={tenant_id} dropped empty legacy collections: {res}")
+            return res
+        except Exception as ce:
+            _log(f"[CLEANUP] tenant={tenant_id} cleanup error: {ce}", "WARNING")
+            return []
+
     # ── ES 索引检查 ───────────────────────────────────────────
     es_index = search.index_name(tenant_id)
     _log(f"[ES] Checking index: {es_index}")
     if not settings.docStoreConn.index_exist(es_index, ""):
         _log(f"[ES] Index '{es_index}' does not exist, sync aborted", "ERROR")
-        return {"total": 0, "success": 0, "failed": 0, "duration": 0}
+        return dict(_empty_result)
     _log(f"[ES] Index '{es_index}' exists: OK")
 
     # ── 构建查询 ──────────────────────────────────────────────
@@ -135,6 +148,7 @@ def sync_chunks_to_milvus(
             settings.docStoreConn.es.clear_scroll(scroll_id=scroll_id)
             r = dict(_empty_result)
             r["duration"] = round(time.time() - start_time, 2)
+            r["dropped_legacy_collections"] = _run_legacy_cleanup()
             return r
 
         batch_num = 0
@@ -191,6 +205,11 @@ def sync_chunks_to_milvus(
                     batch_skipped_empty += 1
                 else:
                     batch_skipped_other += 1
+                    # 这类是“非 KG、非空内容、却没向量”的异常 chunk（embedding 漏跑/字段名拼错/历史脏数据）
+                    # 单独打 WARNING 把 id 暴露出来，便于回溯具体文档
+                    _log(f"[OTHER] no-vec but non-empty content: chunk_id={c.get('id')}, "
+                         f"kb_id={c.get('kb_id')}, doc_id={c.get('doc_id')}, "
+                         f"content_len={content_len}", "WARNING")
 
             batch_skipped = batch_skipped_kg + batch_skipped_empty + batch_skipped_other
             batch_success = 0
@@ -255,6 +274,11 @@ def sync_chunks_to_milvus(
         _log(f"[SYNC] Unexpected error: {e}", "ERROR")
         logger.error("Sync failed", exc_info=True)
 
+    # ── 顺手清理：丢弃本租户已无数据的遗留 collection（无 _d{dim} 后缀的旧版本集合） ──
+    # 这些集合会让 verify/diff 输出多出一行 count=0 的 noise，而且 legacy schema
+    # 与新的 per-dim 写入路径不兼容，留着没用。非空的会保留并打 warning。
+    dropped_legacy: List[str] = _run_legacy_cleanup()
+
     duration = round(time.time() - start_time, 2)
     skipped = skipped_kg + skipped_empty + skipped_other
     skip_detail = f" (kg={skipped_kg}, empty={skipped_empty}, other={skipped_other})" if skipped else ""
@@ -271,19 +295,37 @@ def sync_chunks_to_milvus(
             "other": skipped_other,
         },
         "failed": failed,
-        "duration": duration
+        "duration": duration,
+        "dropped_legacy_collections": dropped_legacy,
     }
 
 
+_TENANT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+
+
 def list_all_tenant_ids() -> List[str]:
-    """从ES中枚举所有 ragflow_{tenant_id} 索引，返回 tenant_id 列表"""
+    """从ES中枚举所有 ragflow_{tenant_id} 索引，返回 tenant_id 列表
+
+    只接受真正的租户 chunk 索引（ragflow_<32位hex>），排除派生索引：
+    - ragflow_doc_meta_*  文档元数据
+    - ragflow_kg_*        GraphRAG 图数据
+    - 其他带下划线的派生索引
+    """
     _log("[ES] Listing all ragflow_* indices ...")
     try:
         indices = settings.docStoreConn.es.indices.get_alias(index="ragflow_*")
         tenant_ids = []
+        skipped_indices = []
         for idx_name in indices.keys():
-            if idx_name.startswith("ragflow_"):
-                tenant_ids.append(idx_name[len("ragflow_"):])
+            if not idx_name.startswith("ragflow_"):
+                continue
+            suffix = idx_name[len("ragflow_"):]
+            if _TENANT_ID_PATTERN.match(suffix):
+                tenant_ids.append(suffix)
+            else:
+                skipped_indices.append(idx_name)
+        if skipped_indices:
+            _log(f"[ES] Skipped {len(skipped_indices)} non-tenant indices: {skipped_indices}")
         _log(f"[ES] Found {len(tenant_ids)} tenant index(es): {tenant_ids}")
         return tenant_ids
     except Exception as e:
