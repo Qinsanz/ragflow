@@ -15,15 +15,30 @@
 #
 
 import logging
+import os
 import re
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 from common import settings
 from rag.nlp import search
 
 logger = logging.getLogger(__name__)
+
+# Milvus 标签同步专用后台线程池，**与 RAGFlow 主线程池隔离**。
+# 设计取舍：
+# - max_workers 故意小（默认 2）：单次 tag sync 含 ES scroll + Milvus upsert
+#   + flush，本身耗时几百 ms 到几十秒；并发太高会把 Milvus / ES 打到性能拐点
+#   反而拖慢主链路。两个 worker 足够吸收常见的几个并发标签更新；超量自然排队。
+# - 通过 MILVUS_TAG_SYNC_WORKERS 环境变量可调（生产想要更高并发可以放大）。
+# - daemon 进程退出时丢弃在飞任务：可接受 —— ES 是事实源，ops 用
+#   /api/v1/milvus/sync 一行命令就能补刀。
+_TAG_SYNC_EXECUTOR = ThreadPoolExecutor(
+    max_workers=int(os.getenv("MILVUS_TAG_SYNC_WORKERS", "2") or "2"),
+    thread_name_prefix="milvus-tag-sync",
+)
 
 # CLI 模式下才额外 print 到 stdout；HTTP/服务场景只走 logger，避免重复日志
 _CLI_MODE = False
@@ -303,6 +318,19 @@ def sync_chunks_to_milvus(
     # 与新的 per-dim 写入路径不兼容，留着没用。非空的会保留并打 warning。
     dropped_legacy: List[str] = _run_legacy_cleanup()
 
+    # ── 强制 flush 让本次 upsert 立即对 search/query 可见 ──
+    # Milvus upsert 默认进 growing segment，autoflush 间隔几十秒级，期间 Attu / Java
+    # 检索可能看到旧数据。两个 caller（/api/v1/milvus/sync 手工兜底、
+    # sync_milvus_after_tag_update 标签更新自动同步）都期望"调完立刻可见"，所以
+    # 在 sync 收尾统一 flush 一次。flush 会 seal 当前 segment（约 300ms-1s），对
+    # 标签更新这种 admin/低频操作可接受；不要在 task_executor 这种每 chunk 写入的
+    # hot path 里调，会产出大量小 segment 影响检索。
+    if success > 0:
+        try:
+            settings.milvusConn.flush_tenant_collections(tenant_id)
+        except Exception as fe:
+            _log(f"[FLUSH] tenant={tenant_id} failed (non-fatal): {fe}", "WARNING")
+
     duration = round(time.time() - start_time, 2)
     skipped = skipped_kg + skipped_empty + skipped_other
     skip_detail = f" (kg={skipped_kg}, empty={skipped_empty}, other={skipped_other})" if skipped else ""
@@ -323,6 +351,125 @@ def sync_chunks_to_milvus(
         "dropped_legacy_collections": dropped_legacy,
         "created_scalar_indexes": created_indexes,
     }
+
+
+def submit_milvus_tag_sync(
+    tenant_id: str,
+    kb_id: Optional[str] = None,
+    doc_ids: Optional[List[str]] = None,
+) -> None:
+    """Fire-and-forget：把 Milvus 标签同步丢进后台线程池，**立即返回**。
+
+    用于 update_tags / bulk_update_tags / rm_tags / rename_tag 这类用户接口 —
+    ES 改完即可 200 返回，Milvus 同步（ES refresh → scroll → upsert → flush，
+    大文档可能 10-30 秒）在后台慢慢做，**用户不会感知卡顿**。
+
+    失败语义：
+    - 单次同步内部异常 → :func:`sync_milvus_after_tag_update` 自己吞掉打 ERROR log
+    - 线程池 submit 失败（关闭 / 队列满）→ 这里吞掉打 ERROR log
+    - 进程退出导致在飞同步丢失 → ES 是事实源，ops 用 /api/v1/milvus/sync 补刀
+    - 任何情况都不抛错给调用方，调用方不必 try / except
+
+    并发与排队：
+    - 后台池 max_workers 默认 2（{@code MILVUS_TAG_SYNC_WORKERS} 环境变量可调）
+    - 超过即排队，避免并发过高把 Milvus / ES 打到性能拐点
+    """
+    try:
+        _TAG_SYNC_EXECUTOR.submit(
+            sync_milvus_after_tag_update, tenant_id, kb_id, doc_ids
+        )
+        logger.debug(
+            "[milvus tag sync] submitted async: "
+            f"tenant={tenant_id}, kb={kb_id}, "
+            f"docs={(len(doc_ids) if doc_ids else 'all')}"
+        )
+    except Exception as e:
+        logger.error(
+            f"[milvus tag sync] submit FAILED (non-fatal): tenant={tenant_id}, "
+            f"kb={kb_id}, docs={(len(doc_ids) if doc_ids else 'all')}: {e}",
+            exc_info=True,
+        )
+
+
+def sync_milvus_after_tag_update(
+    tenant_id: str,
+    kb_id: Optional[str] = None,
+    doc_ids: Optional[List[str]] = None,
+) -> None:
+    """ES 标签更新后回写 Milvus（best-effort，**绝不抛错**，不影响主流程）。
+
+    .. note::
+        生产代码请用 :func:`submit_milvus_tag_sync` 异步提交，本函数是 worker，
+        会同步阻塞执行（含 ES scroll + Milvus upsert + flush）。直接调用只在
+        排查问题或单元测试场景使用。
+
+    复用 :func:`sync_chunks_to_milvus`：从 ES 拉 chunk 的最新 tag_kwd + 向量，
+    upsert 到 Milvus（按 chunk_id 幂等）。所以调用约定是 **ES 更新先成功，
+    然后调本函数**，Milvus 自然拿到新 tag。
+
+    Args:
+        tenant_id: 必填租户 ID
+        kb_id:    可选；不传则按 doc_ids 限定（用于 bulk_update_tags 这类
+                  跨多个 KB 的接口，但目前调用方都能拿到 kb_id，建议传）
+        doc_ids:  可选；指定文档列表（bulk_update_tags / update_tags 已知 doc_id 时用）
+                  None + kb_id 给出 → 同步整个 KB（rm_tags / rename_tags 用）
+
+    使用约束：
+    - **必须在 ES 更新成功后调用**：本函数从 ES 读 tag_kwd，ES 还没改 = 同步白做
+    - 任何异常（Milvus 连不上、ES 查询失败、写入超时）都被吞掉只 log，调用方
+      不需要 try/except；调用方继续返回 200 即可
+    - 同步范围越大越慢（rm_tags 整 KB 走全量 scroll），调用方根据语义决定粒度
+    - 不要在 hot path 调用（检索期）：本函数会触发 ES scroll + Milvus upsert
+    """
+    try:
+        if not getattr(settings, "milvusConn", None) or not settings.milvusConn.enabled:
+            logger.debug(
+                "[milvus tag sync] Milvus disabled, skip "
+                f"(tenant={tenant_id}, kb={kb_id}, docs={len(doc_ids) if doc_ids else 'all'})"
+            )
+            return
+
+        # 强制 ES 刷新：调用方刚跑完 docStoreConn.update_by_query（refresh=False），
+        # 不显式刷新的话，紧接着的 scroll 读到的是"半新半旧"状态 —— 部分 shard 已
+        # refresh 出新 tag_kwd、部分还是旧值，sync 把这种 mixed 状态写进 Milvus
+        # 后就形成"同一 doc_id 下部分 chunk 有标签 2、部分没有"的不一致数据。
+        # 这一步把不一致挡在 sync 入口处。
+        if hasattr(settings.docStoreConn, "es"):
+            try:
+                from rag.nlp import search as _search
+                settings.docStoreConn.es.indices.refresh(index=_search.index_name(tenant_id))
+            except Exception as re:
+                logger.warning(f"[milvus tag sync] ES refresh failed (continuing): {re}")
+
+        kb_ids = [kb_id] if kb_id else None
+        result = sync_chunks_to_milvus(
+            tenant_id,
+            kb_ids=kb_ids,
+            doc_ids=doc_ids,
+        )
+        success = result.get("success", 0)
+        failed = result.get("failed", 0)
+        # failed > 0 是 Milvus 写入真失败（异常或返回 False），需要 ops 关注；
+        # 其它情况（success/skipped）属于正常路径，info 级别即可。
+        if failed:
+            logger.error(
+                f"[milvus tag sync] PARTIAL FAIL tenant={tenant_id}, kb={kb_id}, "
+                f"docs={(len(doc_ids) if doc_ids else 'all')}, "
+                f"success={success}, failed={failed} → 用 /api/v1/milvus/sync 重跑"
+            )
+        else:
+            logger.info(
+                f"[milvus tag sync] OK tenant={tenant_id}, kb={kb_id}, "
+                f"docs={(len(doc_ids) if doc_ids else 'all')}, success={success}"
+            )
+    except Exception as e:
+        # 永不抛出 —— 业务侧 ES 已经更新成功，Milvus 同步是兜底；
+        # 失败时打 ERROR 让 ops 能在日志里 grep 出来手工 /api/v1/milvus/sync
+        logger.error(
+            f"[milvus tag sync] FAILED (non-fatal) tenant={tenant_id}, kb={kb_id}, "
+            f"docs={(len(doc_ids) if doc_ids else 'all')}: {e}",
+            exc_info=True,
+        )
 
 
 _TENANT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")

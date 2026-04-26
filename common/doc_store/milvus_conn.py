@@ -490,6 +490,33 @@ class MilvusConnection:
                 logger.error(f"[cleanup] failed on {name}: {e}", exc_info=True)
         return dropped
 
+    def flush_tenant_collections(self, tenant_id: str) -> int:
+        """
+        强制 flush 本租户所有 collection 的 growing segment，让最近 upsert/delete
+        立即对 search/query 可见，避开 Milvus 默认 autoflush 间隔（数十秒级）。
+
+        使用场景：
+        - 业务侧"标签更新后立即可见"这类需要强一致的同步操作
+        - /api/v1/milvus/sync 收尾，让 ops 跑完立刻能在 Attu / search 验证
+
+        不要在 hot path（每条 chunk insert 后）调用 —— flush 会立即 seal 当前
+        growing segment，频繁 flush 会产出大量小 segment，影响检索性能。
+
+        :return: 触发 flush 的 collection 数量（最佳努力，单个失败不影响其他）
+        """
+        if not self._ensure_connected():
+            return 0
+        flushed = 0
+        for name in self._list_tenant_collections(tenant_id):
+            try:
+                Collection(name, using=self.alias).flush()
+                flushed += 1
+            except Exception as e:
+                logger.warning(f"flush_tenant_collections: flush {name} failed: {e}")
+        if flushed:
+            logger.info(f"flush_tenant_collections: flushed {flushed} collection(s) for tenant={tenant_id}")
+        return flushed
+
     def drop_collection(self, tenant_id: str) -> bool:
         """
         Drop ALL Milvus collections belonging to this tenant (all dims + legacy).

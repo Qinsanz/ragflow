@@ -47,6 +47,7 @@ from api.db.db_models import File
 from api.utils.api_utils import get_json_result
 from api.utils.tenant_utils import ensure_tenant_model_id_for_params
 from rag.nlp import search
+from rag.utils.milvus_sync import submit_milvus_tag_sync
 from api.constants import DATASET_NAME_LIMIT
 from rag.utils.redis_conn import REDIS_CONN
 from common.constants import RetCode, PipelineTaskType, StatusEnum, VALID_TASK_STATUS, FileSource, LLMType, PAGERANK_FLD
@@ -404,11 +405,22 @@ async def rm_tags(kb_id):
         )
     e, kb = KnowledgebaseService.get_by_id(kb_id)
 
+    es_any_updated = False
     for t in req["tags"]:
-        settings.docStoreConn.update({"tag_kwd": t, "kb_id": [kb_id]},
-                                     {"remove": {"tag_kwd": t}},
-                                     search.index_name(kb.tenant_id),
-                                     kb_id)
+        try:
+            settings.docStoreConn.update({"tag_kwd": t, "kb_id": [kb_id]},
+                                         {"remove": {"tag_kwd": t}},
+                                         search.index_name(kb.tenant_id),
+                                         kb_id)
+            es_any_updated = True
+        except Exception as e:
+            logging.error(f"rm_tags: ES update_by_query failed for tag={t}, kb={kb_id}: {e}")
+
+    # ES 更新成功后异步提交 Milvus 同步（整 KB 范围 —— rm_tags 影响哪些 doc 不预先知道）
+    # 后台跑，不阻塞响应；大 KB 上 sync 可能慢（全量 scroll + flush）但用户不会卡
+    if es_any_updated:
+        submit_milvus_tag_sync(kb.tenant_id, kb_id)
+
     return get_json_result(data=True)
 
 
@@ -424,10 +436,19 @@ async def rename_tags(kb_id):
         )
     e, kb = KnowledgebaseService.get_by_id(kb_id)
 
-    settings.docStoreConn.update({"tag_kwd": req["from_tag"], "kb_id": [kb_id]},
-                                     {"remove": {"tag_kwd": req["from_tag"].strip()}, "add": {"tag_kwd": req["to_tag"]}},
-                                     search.index_name(kb.tenant_id),
-                                     kb_id)
+    es_updated = False
+    try:
+        settings.docStoreConn.update({"tag_kwd": req["from_tag"], "kb_id": [kb_id]},
+                                         {"remove": {"tag_kwd": req["from_tag"].strip()}, "add": {"tag_kwd": req["to_tag"]}},
+                                         search.index_name(kb.tenant_id),
+                                         kb_id)
+        es_updated = True
+    except Exception as e:
+        logging.error(f"rename_tags: ES update_by_query failed for {req.get('from_tag')}→{req.get('to_tag')}, kb={kb_id}: {e}")
+
+    if es_updated:
+        submit_milvus_tag_sync(kb.tenant_id, kb_id)
+
     return get_json_result(data=True)
 
 

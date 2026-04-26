@@ -48,6 +48,7 @@ from common.constants import RetCode, VALID_TASK_STATUS, ParserType, TaskStatus
 from api.utils.web_utils import CONTENT_TYPE_MAP, apply_safe_file_response_headers, html2pdf, is_valid_url
 from deepdoc.parser.html_parser import RAGFlowHtmlParser
 from rag.nlp import search, rag_tokenizer
+from rag.utils.milvus_sync import submit_milvus_tag_sync
 from common import settings
 from common.doc_store.doc_store_base import OrderByExpr
 
@@ -1140,6 +1141,7 @@ async def update_tags():
             logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
         # Update tag_kwd in document chunks
+        es_updated = False
         try:
             index_name = search.index_name(tenant_id)
             # Directly replace tag_kwd since tags is a complete list, not incremental
@@ -1152,8 +1154,13 @@ async def update_tags():
                 kb_id
             )
             logging.info(f"Update chunk tags result: {result}")
+            es_updated = True
         except Exception as chunk_e:
             logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
+
+        # ES 更新成功后回写 Milvus（best-effort，失败只 log，不影响 API 响应）
+        if es_updated:
+            submit_milvus_tag_sync(tenant_id, kb_id, [doc_id])
 
         return get_json_result(data=True)
     except Exception as e:
@@ -1211,6 +1218,11 @@ async def bulk_update_tags():
 
     try:
         updated_count = 0
+        # 收集 ES 成功更新的 doc，按 (tenant_id, kb_id) 分组，循环结束统一同步 Milvus，
+        # 避免同 KB 内多个 doc 触发多次 sync_chunks_to_milvus 全量 scroll。
+        from collections import defaultdict
+        milvus_sync_buckets: "dict[tuple[str, str], list[str]]" = defaultdict(list)
+
         for doc_id in doc_ids:
             e, doc = DocumentService.get_by_id(doc_id)
             if not e:
@@ -1275,6 +1287,7 @@ async def bulk_update_tags():
                 logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
             # Update tag_kwd in document chunks
+            chunk_es_updated = False
             try:
                 index_name = search.index_name(tenant_id)
                 # Directly replace tag_kwd since new_tags is a complete list, not incremental
@@ -1284,10 +1297,20 @@ async def bulk_update_tags():
                     index_name,
                     kb_id
                 )
+                chunk_es_updated = True
             except Exception as chunk_e:
                 logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
 
+            if chunk_es_updated:
+                milvus_sync_buckets[(tenant_id, kb_id)].append(doc_id)
+
             updated_count += 1
+
+        # 循环结束后批量异步提交 Milvus 同步（按 tenant/kb 分组），fire-and-forget
+        # 不阻塞 API 响应；单次大批量更新（如 /batch-catalog 移 50 个文档）→ 1 个
+        # bucket → 1 个后台任务，不会把池子打爆。
+        for (tenant_id, kb_id), grouped_doc_ids in milvus_sync_buckets.items():
+            submit_milvus_tag_sync(tenant_id, kb_id, grouped_doc_ids)
 
         return get_json_result(data={"updated_count": updated_count})
     except Exception as e:
