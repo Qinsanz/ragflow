@@ -285,6 +285,8 @@ export default {
       enabled: '启用',
       disabled: '禁用',
       bulkEditTags: '批量编辑标签',
+      bulkEditExt: '批量设置扩展',
+      extJson: '扩展',
       action: '动作',
       parsingStatus: '解析状态',
       parsingStatusTip:
@@ -1245,6 +1247,15 @@ General：实体和关系提取提示来自 GitHub - microsoft/graphrag：基于
       setMode: '替换所有标签',
       addMode: '添加到现有标签',
       removeMode: '从现有标签移除',
+      extJson: '扩展参数（JSON / 文本）',
+      extJsonPlaceholder: '自由文本 / JSON / 长链接 ...',
+      editExt: '编辑扩展参数（JSON / 文本）',
+      extHelp:
+        '存为单个 LONGTEXT 字段（MySQL 4GB · ES 全文子串可检索 · Milvus 上限 64KB 自动截断）。',
+      bulkSetExt: '设置扩展参数（覆盖）',
+      bulkSetExtSubmit: '覆盖',
+      bulkSetExtHelp: '将覆盖 {{count}} 个文档的扩展参数。留空表示清空。',
+      chars: '字符',
     },
     flow: {
       preprocess: {

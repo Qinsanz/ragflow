@@ -227,8 +227,49 @@ def _vec_stats(vec):
         return None, 0, 0.0, 0
 
 
+def _verify_mysql(doc_id: str) -> dict:
+    """Pull doc-level tags / ext_json from MySQL Document row for cross-checking
+    against ES chunks and Milvus chunks. Free-form ext_json is returned verbatim
+    as a string (no parsing — user may store anything).
+    """
+    out = {
+        "doc_id": doc_id,
+        "found": False,
+        "kb_id": None,
+        "tenant_id": None,
+        "name": None,
+        "tags": [],
+        "ext_json": "",
+        "error": None,
+    }
+    try:
+        from api.db.db_models import Document, Knowledgebase
+        doc_info = (
+            Document.select(Document, Knowledgebase.tenant_id)
+            .join(Knowledgebase, on=(Knowledgebase.id == Document.kb_id))
+            .where(Document.id == doc_id)
+            .first()
+        )
+        if not doc_info:
+            return out
+        out["found"] = True
+        out["kb_id"] = doc_info.kb_id
+        out["tenant_id"] = doc_info.knowledgebase.tenant_id
+        out["name"] = doc_info.name
+        out["tags"] = list(doc_info.tags or [])
+        # ext_json 可能是 None / 空串 / 任意自由文本，直接当字符串透传
+        ev = getattr(doc_info, "ext_json", "") or ""
+        if not isinstance(ev, str):
+            ev = str(ev)
+        out["ext_json"] = ev
+    except Exception as e:
+        logger.error(f"[milvus_verify] MySQL query failed: {e}", exc_info=True)
+        out["error"] = f"MySQL query failed: {e}"
+    return out
+
+
 def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
-    """Fetch all ES chunks for doc_id and summarize vector info."""
+    """Fetch all ES chunks for doc_id and summarize vector info + tag_kwd / ext_tks."""
     out = {
         "index": None,
         "index_exists": False,
@@ -239,6 +280,11 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
         "vec_fields": [],
         "vec_dims": {},
         "ids": [],
+        # tag_kwd / ext_tks 聚合：用 set 收集后转 sorted list；ext_tks 通常文档级一致，
+        # 出现 distinct>1 直接说明 chunk 之间不一致，往往是同步漏写或 ES update_by_query 半成功。
+        "tag_kwd_set": [],
+        "ext_tks_distinct": [],
+        "ext_tks_distinct_count": 0,
         "sample": None,
         "error": None,
     }
@@ -255,7 +301,7 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
 
         es_query = {
             "query": {"bool": {"filter": [{"term": {"doc_id": doc_id}}]}},
-            "_source": ["kb_id", "doc_id", "tag_kwd", "knowledge_graph_kwd",
+            "_source": ["kb_id", "doc_id", "tag_kwd", "ext_tks", "knowledge_graph_kwd",
                         "content_with_weight", "q_*_vec"],
             "size": 10000,
         }
@@ -268,6 +314,8 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
 
         vec_field_set = set()
         vec_dim_counter = {}
+        tag_kwd_set: set = set()
+        ext_tks_set: set = set()
         for hit in hits:
             src = hit["_source"]
             out["ids"].append(hit["_id"])
@@ -290,8 +338,30 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
                 else:
                     out["no_vec_breakdown"]["other"] += 1
 
+            # tag_kwd 是 list[str]；展平到全局 set 看本 doc 用过哪些标签
+            tk = src.get("tag_kwd") or []
+            if isinstance(tk, list):
+                for t in tk:
+                    if isinstance(t, str):
+                        tag_kwd_set.add(t)
+            elif isinstance(tk, str) and tk:
+                tag_kwd_set.add(tk)
+
+            # ext_tks 是单个文本字段；正常情况下同一 doc 所有 chunk 应当一致
+            ev = src.get("ext_tks")
+            if isinstance(ev, list):
+                ev = " ".join(str(x) for x in ev)
+            elif ev is None:
+                ev = ""
+            elif not isinstance(ev, str):
+                ev = str(ev)
+            ext_tks_set.add(ev)
+
         out["vec_fields"] = sorted(vec_field_set)
         out["vec_dims"] = vec_dim_counter
+        out["tag_kwd_set"] = sorted(tag_kwd_set)
+        out["ext_tks_distinct"] = sorted(ext_tks_set)
+        out["ext_tks_distinct_count"] = len(ext_tks_set)
 
         if hits:
             s = hits[0]["_source"]
@@ -301,6 +371,8 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
                 "id": hits[0]["_id"],
                 "kb_id": s.get("kb_id", ""),
                 "doc_id": s.get("doc_id", ""),
+                "tag_kwd": s.get("tag_kwd") or [],
+                "ext_tks": s.get("ext_tks") or "",
                 "knowledge_graph_kwd": s.get("knowledge_graph_kwd", ""),
                 "content_preview": (s.get("content_with_weight") or "")[:200],
                 "vec_field": vf,
@@ -320,7 +392,12 @@ def _verify_es(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
 
 
 def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> dict:
-    """Query Milvus for all collections of the tenant that contain doc_id."""
+    """Query Milvus for all collections of the tenant that contain doc_id.
+
+    Also pulls tag_kwd and (when collection schema has it) ext_json so callers
+    can eyeball the same fields across MySQL / ES / Milvus without re-querying.
+    ext_json is treated as opaque free-form text — no parsing, just string compare.
+    """
     out = {
         "enabled": False,
         "expected_collection_hint": None,
@@ -328,6 +405,11 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
         "per_collection": {},
         "total": 0,
         "ids": [],
+        # 同 ES 的全局聚合：tag_kwd 展平 set，ext_json 收 distinct（distinct>1 直接说明不一致）
+        "tag_kwd_set": [],
+        "ext_json_distinct": [],
+        "ext_json_distinct_count": 0,
+        "ext_json_field_present": False,  # 老 collection 没这个字段时给前端显式标识
         "sample": None,
         "error": None,
     }
@@ -351,14 +433,25 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
     esc = doc_id.replace('"', '\\"')
     expr = f'doc_id == "{esc}"'
 
+    tag_kwd_set: set = set()
+    ext_json_set: set = set()
+    any_collection_has_ext = False
+
     first_sample_set = False
     for cname in collections:
         try:
             col = Collection(cname, using=alias)
             col.load()
+            schema_fields = {f.name for f in col.schema.fields}
+            has_ext = "ext_json" in schema_fields
+            if has_ext:
+                any_collection_has_ext = True
+            output_fields = ["chunk_id", "kb_id", "doc_id", "tag_kwd", "vector"]
+            if has_ext:
+                output_fields.insert(4, "ext_json")
             rows = col.query(
                 expr=expr,
-                output_fields=["chunk_id", "kb_id", "doc_id", "tag_kwd", "vector"],
+                output_fields=output_fields,
                 limit=16384,
             )
             # Convert Milvus rows (and their protobuf values) into native Python primitives
@@ -371,7 +464,28 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
         ids = [r.get("chunk_id") for r in rows]
         out["ids"].extend(ids)
         out["total"] += len(rows)
-        out["per_collection"][cname] = {"count": len(rows), "ids_sample": ids[:10]}
+        out["per_collection"][cname] = {
+            "count": len(rows),
+            "ids_sample": ids[:10],
+            "has_ext_json_field": has_ext,
+        }
+
+        # 聚合 tag_kwd / ext_json
+        for r in rows:
+            tk = r.get("tag_kwd") or []
+            if isinstance(tk, list):
+                for t in tk:
+                    if isinstance(t, str):
+                        tag_kwd_set.add(t)
+            elif isinstance(tk, str) and tk:
+                tag_kwd_set.add(tk)
+            if has_ext:
+                ev = r.get("ext_json", "")
+                if ev is None:
+                    ev = ""
+                elif not isinstance(ev, str):
+                    ev = str(ev)
+                ext_json_set.add(ev)
 
         if rows and not first_sample_set:
             r0 = rows[0]
@@ -383,6 +497,8 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
                 "kb_id": r0.get("kb_id"),
                 "doc_id": r0.get("doc_id"),
                 "tag_kwd": r0.get("tag_kwd"),
+                "ext_json": r0.get("ext_json", "") if has_ext else None,
+                "has_ext_json_field": has_ext,
                 "vec_dim": dim,
                 "vec_norm": norm,
                 "vec_non_zero": nz,
@@ -392,6 +508,11 @@ def _verify_milvus(tenant_id: str, doc_id: str, include_full_vector: bool) -> di
                 sample["vec_full"] = vec
             out["sample"] = sample
             first_sample_set = True
+
+    out["tag_kwd_set"] = sorted(tag_kwd_set)
+    out["ext_json_distinct"] = sorted(ext_json_set)
+    out["ext_json_distinct_count"] = len(ext_json_set)
+    out["ext_json_field_present"] = any_collection_has_ext
 
     return out
 
@@ -450,48 +571,58 @@ def _compare_same_id_vector(es_info: dict, milvus_info: dict, tenant_id: str, in
 @login_required
 async def milvus_verify():
     """
-    对比 ES 与 Milvus 中同一 doc_id 的 chunk 数据，排查双写问题。
+    对比 MySQL / ES / Milvus 中同一 doc_id 的数据，排查双写问题。
 
     Query params:
         doc_id (required): 要核对的文档 ID
         tenant_id (optional): 默认当前登录用户的 tenant
         include_full_vector (optional, default false): 是否返回完整向量（1024 维数据量较大）
 
-    Response data:
+    Response data 关键字段:
     {
-        "tenant_id": "...",
-        "doc_id": "...",
-        "es": {
-            "index": "ragflow_xxx",
-            "index_exists": true,
-            "total": 42,
-            "with_vec": 40,
-            "no_vec": 2,
-            "no_vec_breakdown": {"kg": 2, "empty": 0, "other": 0},
-            "vec_fields": ["q_1024_vec"],
-            "vec_dims": {"q_1024_vec": 40},
-            "ids": [...],
-            "sample": {id, kb_id, content_preview, vec_dim, vec_norm, vec_preview}
+      "tenant_id": "...",
+      "doc_id": "...",
+      "mysql": {
+        "found": true, "kb_id": "...", "name": "...",
+        "tags": ["t1","t2"], "ext_json": "<free-form 字符串>"
+      },
+      "es": {
+        "index": "ragflow_<tenant>", "total": 42, "with_vec": 40, "no_vec": 2,
+        "tag_kwd_set": ["t1","t2"],            // 本 doc 在 chunk 索引里出现过的 tag 全集
+        "ext_tks_distinct": ["..."],           // 本 doc 在 chunk 索引里出现过的 ext_tks 去重值
+        "ext_tks_distinct_count": 1,           // > 1 表明同 doc 不同 chunk 之间不一致
+        "sample": {id, tag_kwd, ext_tks, content_preview, vec_dim, vec_preview}
+      },
+      "milvus": {
+        "enabled": true, "collections_found": [...], "total": 40,
+        "ext_json_field_present": true,        // 老 collection 没扩字段时为 false
+        "tag_kwd_set": ["t1","t2"],
+        "ext_json_distinct": ["..."],
+        "ext_json_distinct_count": 1,
+        "sample": {chunk_id, tag_kwd, ext_json, vec_dim, vec_preview}
+      },
+      "diff": {
+        "status": "OK" | "EMPTY" | "ES_ONLY" | "MILVUS_ONLY"
+                  | "MISSING_IN_MILVUS" | "ORPHAN_IN_MILVUS" | "MIXED",
+        "es_total", "milvus_total", "matched", ...,
+        "vector_sample": { ... },
+        "tags": {
+          "mysql": [...], "es": [...], "milvus": [...],
+          "mysql_es_match", "mysql_milvus_match", "es_milvus_match", "all_match",
+          "missing_in_es", "missing_in_milvus", "es_only", "milvus_only"
         },
-        "milvus": {
-            "enabled": true,
-            "collections_found": ["ragflow_xxx_d1024"],
-            "per_collection": {"ragflow_xxx_d1024": {"count": 40, "ids_sample": [...]}},
-            "total": 40,
-            "ids": [...],
-            "sample": {chunk_id, kb_id, vec_dim, vec_norm, vec_preview}
-        },
-        "diff": {
-            "status": "OK" | "COUNT_MISMATCH" | "ES_ONLY" | "MILVUS_ONLY" | "MIXED",
-            "matched": 40,
-            "es_only_count": 0,
-            "milvus_only_count": 0,
-            "es_only_ids_sample": [],
-            "milvus_only_ids_sample": [],
-            "vector_sample": {same_id_checked, es_vec_preview, milvus_vec_preview,
-                              preview_equal, norm_diff}
+        "ext": {
+          "mysql": "<str>", "es": "<str>", "milvus": "<str>",
+          "es_distinct_values": [...], "es_consistent_across_chunks": true,
+          "milvus_distinct_values": [...], "milvus_consistent_across_chunks": true,
+          "milvus_field_present": true,
+          "mysql_es_match", "mysql_milvus_match", "es_milvus_match", "all_match"
+            // *_match 为 null 表示该层缺数据/缺字段，无法对比（例如老 Milvus 无 ext_json）
         }
+      }
     }
+
+    注意：ext_json 是用户自由文本/JSON 字符串，全程按字符串原样对比，不做 JSON parse。
     """
     doc_id = (request.args.get("doc_id") or "").strip()
     if not doc_id:
@@ -501,6 +632,7 @@ async def milvus_verify():
     include_full_vector = (request.args.get("include_full_vector") or "false").lower() == "true"
 
     def _do():
+        mysql_info = _verify_mysql(doc_id)
         es_info = _verify_es(tenant_id, doc_id, include_full_vector)
         milvus_info = _verify_milvus(tenant_id, doc_id, include_full_vector)
 
@@ -529,6 +661,63 @@ async def milvus_verify():
         else:
             status = "MIXED"
 
+        # ── tags 三方一致性 ────────────────────────────────────────
+        # MySQL.tags(list) vs ES 里 tag_kwd 全集 vs Milvus 里 tag_kwd 全集
+        mysql_tags_set = set(mysql_info.get("tags") or [])
+        es_tag_set = set(es_info.get("tag_kwd_set") or [])
+        mv_tag_set = set(milvus_info.get("tag_kwd_set") or [])
+        tags_diff = {
+            "mysql": sorted(mysql_tags_set),
+            "es":    sorted(es_tag_set),
+            "milvus": sorted(mv_tag_set),
+            "mysql_es_match":     mysql_tags_set == es_tag_set,
+            "mysql_milvus_match": mysql_tags_set == mv_tag_set,
+            "es_milvus_match":    es_tag_set == mv_tag_set,
+            "all_match": mysql_tags_set == es_tag_set == mv_tag_set,
+            "es_only": sorted(es_tag_set - mysql_tags_set),
+            "milvus_only": sorted(mv_tag_set - mysql_tags_set),
+            "missing_in_es":     sorted(mysql_tags_set - es_tag_set),
+            "missing_in_milvus": sorted(mysql_tags_set - mv_tag_set),
+        }
+
+        # ── ext 三方一致性 ────────────────────────────────────────
+        # MySQL.ext_json (单个字符串) vs ES 全部 chunk 的 ext_tks (期望同一文档所有 chunk 都一致)
+        # vs Milvus 全部 chunk 的 ext_json (同上)。free-form 文本，纯字符串比对。
+        mysql_ext = mysql_info.get("ext_json", "") or ""
+        es_ext_distinct = es_info.get("ext_tks_distinct") or []
+        mv_ext_distinct = milvus_info.get("ext_json_distinct") or []
+        es_ext_consistent = len(es_ext_distinct) <= 1
+        mv_ext_consistent = len(mv_ext_distinct) <= 1
+        es_ext_value     = es_ext_distinct[0] if es_ext_distinct else ""
+        mv_ext_value     = mv_ext_distinct[0] if mv_ext_distinct else ""
+        ext_diff = {
+            "mysql": mysql_ext,
+            "es": es_ext_value,
+            "es_distinct_values": es_ext_distinct,
+            "es_consistent_across_chunks": es_ext_consistent,
+            "milvus": mv_ext_value,
+            "milvus_distinct_values": mv_ext_distinct,
+            "milvus_consistent_across_chunks": mv_ext_consistent,
+            "milvus_field_present": milvus_info.get("ext_json_field_present", False),
+            "mysql_es_match":     mysql_ext == es_ext_value if es_ext_consistent else False,
+            "mysql_milvus_match": (
+                mysql_ext == mv_ext_value
+                if (mv_ext_consistent and milvus_info.get("ext_json_field_present"))
+                else None  # 老 collection 没字段 → 不参与对比
+            ),
+            "es_milvus_match": (
+                es_ext_value == mv_ext_value
+                if (es_ext_consistent and mv_ext_consistent and milvus_info.get("ext_json_field_present"))
+                else None
+            ),
+            "all_match": (
+                es_ext_consistent and mv_ext_consistent
+                and mysql_ext == es_ext_value == mv_ext_value
+                if milvus_info.get("ext_json_field_present")
+                else (es_ext_consistent and mysql_ext == es_ext_value)
+            ),
+        }
+
         diff = {
             "status": status,
             "es_total": len(es_ids),
@@ -540,6 +729,8 @@ async def milvus_verify():
             "es_only_ids_sample": list(es_only)[:10],
             "milvus_only_ids_sample": list(mv_only)[:10],
             "vector_sample": _compare_same_id_vector(es_info, milvus_info, tenant_id, include_full_vector),
+            "tags": tags_diff,
+            "ext": ext_diff,
         }
 
         # trim large arrays before returning, 保留前 50 个 id 便于排查即可
@@ -549,13 +740,18 @@ async def milvus_verify():
         return {
             "tenant_id": tenant_id,
             "doc_id": doc_id,
+            "mysql": mysql_info,
             "es": es_info,
             "milvus": milvus_info,
             "diff": diff,
         }
 
     data = await asyncio.get_event_loop().run_in_executor(None, _do)
-    logger.info(f"[milvus_verify] tenant={tenant_id}, doc_id={doc_id}, "
-                f"status={data['diff']['status']}, es={data['diff']['es_total']}, "
-                f"milvus={data['diff']['milvus_total']}, matched={data['diff']['matched']}")
+    diff = data["diff"]
+    logger.info(
+        f"[milvus_verify] tenant={tenant_id}, doc_id={doc_id}, "
+        f"status={diff['status']}, es={diff['es_total']}, milvus={diff['milvus_total']}, matched={diff['matched']}, "
+        f"tags_all_match={diff['tags']['all_match']}, ext_all_match={diff['ext']['all_match']}, "
+        f"ext_field_in_milvus={diff['ext']['milvus_field_present']}"
+    )
     return get_json_result(data=data)

@@ -49,6 +49,16 @@ class MilvusConnection:
         )
         self.alias = "default"
 
+        # 进程内缓存：已经验证/补齐过 ext_json 字段的 collection 名集合。
+        # 避免每次 insert/ensure_collection 都打一次 describe + add_collection_field RPC。
+        # MilvusClient 在 lazy_get_client 时建一次复用。
+        self._ext_field_ensured: set = set()
+        # "放弃" 缓存：老版本 Milvus（pre-2.5）不支持 AddCollectionField，
+        # 反复重试只会刷错误日志。第一次失败后把 collection 名记下来，后续 insert
+        # 直接按"无 ext_json 字段"路径走，不再打 RPC。
+        self._ext_field_unsupported: set = set()
+        self._client = None  # type: ignore
+
         # 实际连接状态。和 enabled 解耦：
         #   enabled=True + connected=False → 配置启用但当前连不上，会按节流自动重连
         #   enabled=False                  → 用户主动关闭，所有操作直接早退
@@ -169,11 +179,150 @@ class MilvusConnection:
         """Escape special characters in string for Milvus expression"""
         return value.replace('"', '\\"')
 
+    def _get_client(self):
+        """Lazy MilvusClient (pymilvus 2.5+ schema mutation API)，与 connections.connect 同 host/port。"""
+        if self._client is not None:
+            return self._client
+        try:
+            from pymilvus import MilvusClient
+            uri = f"http://{self.host}:{self.port}"
+            self._client = MilvusClient(uri=uri)
+            return self._client
+        except Exception as e:
+            logger.warning(f"_get_client: build MilvusClient failed (non-fatal, ext_field auto-upgrade disabled): {e}")
+            return None
+
+    def _ensure_ext_field_on_collection(self, collection: "Collection") -> bool:
+        """对单个已存在的 collection 做幂等 ext_json 补字段。
+
+        - 已带字段（schema 含 ext_json）→ 缓存后 True 早退
+        - 不带字段 → 调 MilvusClient.add_collection_field (Milvus 2.5+) 加上，
+          再 best-effort 建 INVERTED 索引；成功后入缓存
+        - 任何步骤失败都只 log warn，**绝不抛错**：调用方继续按"无 ext_json 字段"路径走
+          （insert() 的向后兼容分支会自动跳过 ext_json，写入仍成功）
+
+        返回值：True 表示 collection 现在保证有 ext_json 字段，False 表示没有
+        （插入端会按缺字段路径走，不影响 ES 主路径）。
+        """
+        try:
+            if collection.name in self._ext_field_ensured:
+                return True
+            if collection.name in self._ext_field_unsupported:
+                # 已知本进程内此 collection 所在的 Milvus 服务端不支持在线扩字段，
+                # 不再 RPC，直接走"无 ext_json"路径
+                return False
+            field_names = {f.name for f in collection.schema.fields}
+            if "ext_json" in field_names:
+                self._ext_field_ensured.add(collection.name)
+                return True
+
+            client = self._get_client()
+            if client is None:
+                return False
+
+            # Milvus 要求给已有 collection 加字段时必须 nullable=True 或带 default_value，
+            # 因为存量行没法回填。我们两个都给：旧行读到 default_value=""，新写入正常覆盖。
+            try:
+                client.add_collection_field(
+                    collection_name=collection.name,
+                    field_name="ext_json",
+                    data_type=DataType.VARCHAR,
+                    nullable=True,
+                    default_value="",
+                    max_length=65535,
+                )
+            except Exception as ae:
+                # Milvus <2.5 没实现 AddCollectionField，会回 UNIMPLEMENTED；
+                # 任何其它写入失败也算"这台 Milvus 暂时不能在线升级"。
+                # 入"放弃缓存"避免下一次保存又来一遍。
+                msg = str(ae)
+                if "UNIMPLEMENTED" in msg or "AddCollectionField" in msg:
+                    logger.warning(
+                        f"[ext_field upgrade] {collection.name}: Milvus server too old for "
+                        f"AddCollectionField (need ≥2.5). Falling back to 'no ext_json' "
+                        f"write path. To enable: drop & resync this collection."
+                    )
+                else:
+                    logger.warning(
+                        f"[ext_field upgrade] {collection.name}: add_collection_field failed "
+                        f"(non-fatal, insert will skip ext_json): {ae}"
+                    )
+                self._ext_field_unsupported.add(collection.name)
+                return False
+            logger.info(f"[ext_field upgrade] {collection.name}: added ext_json VARCHAR(65535)")
+
+            # 顺手建 INVERTED 索引（best-effort，失败不阻塞主流程）
+            try:
+                # 重新加载 collection 让本进程后续读到新字段
+                collection = Collection(collection.name, using=self.alias)
+                existing = {idx.field_name for idx in collection.indexes}
+                if "ext_json" not in existing:
+                    try:
+                        collection.release()
+                    except Exception:
+                        pass
+                    collection.create_index("ext_json", {"index_type": "INVERTED"})
+                    try:
+                        collection.load()
+                    except Exception:
+                        pass
+                    logger.info(f"[ext_field upgrade] {collection.name}: created INVERTED index on ext_json")
+            except Exception as ie:
+                logger.warning(f"[ext_field upgrade] {collection.name}: index create failed (non-fatal): {ie}")
+
+            self._ext_field_ensured.add(collection.name)
+            return True
+        except Exception as e:
+            logger.warning(
+                f"[ext_field upgrade] {collection.name}: unexpected failure (non-fatal, "
+                f"insert will skip ext_json): {e}"
+            )
+            self._ext_field_unsupported.add(collection.name)
+            return False
+
+    def ensure_ext_field(self, tenant_id: str) -> Dict[str, str]:
+        """对指定租户下**所有** collection 做 ext_json 字段的幂等补齐。
+
+        - 给 ``/api/v1/milvus/sync``、``submit_milvus_ext_sync`` 这类管理面入口用，
+          一次扫整个租户。``ensure_collection`` 自带单 collection 的补齐，hot path
+          不需要再调本方法。
+        - 返回 ``{collection_name: status}``：``"present"`` 已有字段、``"added"`` 新加成功、
+          ``"failed"`` 加失败（不抛错，调用方按 collection 没字段处理即可）
+        """
+        if not self._ensure_connected():
+            return {}
+        out: Dict[str, str] = {}
+        for name in self._list_tenant_collections(tenant_id):
+            try:
+                # 已知不支持 / 已升级过：跳过，不打 RPC
+                if name in self._ext_field_ensured:
+                    out[name] = "present"
+                    continue
+                if name in self._ext_field_unsupported:
+                    out[name] = "unsupported"
+                    continue
+                col = Collection(name, using=self.alias)
+                already = "ext_json" in {f.name for f in col.schema.fields}
+                if already:
+                    out[name] = "present"
+                    self._ext_field_ensured.add(name)
+                    continue
+                ok = self._ensure_ext_field_on_collection(col)
+                out[name] = "added" if ok else "unsupported"
+            except Exception as e:
+                logger.error(f"[ensure_ext_field] {name}: {e}", exc_info=True)
+                out[name] = "failed"
+        return out
+
     def ensure_collection(self, tenant_id: str, vector_dim: int) -> Optional[Collection]:
         """
         Ensure collection exists for (tenant, vector_dim), create if not present.
         One collection per (tenant, dim) — so a tenant can hold chunks from
         KBs using different embedding models without dim conflict.
+
+        For pre-existing collections that lack the ``ext_json`` field (老部署升级后),
+        this also kicks off an idempotent in-process upgrade via ``_ensure_ext_field_on_collection``
+        so users can fix老数据 just by hitting "保存" on the UI — no manual SQL/migrations.
         """
         if not self._ensure_connected():
             return None
@@ -182,7 +331,13 @@ class MilvusConnection:
 
         try:
             if utility.has_collection(collection_name, using=self.alias):
-                return Collection(collection_name, using=self.alias)
+                col = Collection(collection_name, using=self.alias)
+                # 进程内幂等：第一次 insert 时 add_collection_field，后续 hit 缓存秒过。
+                # 补完字段后必须重新构造 Collection，让 schema 读到新加的 ext_json。
+                upgraded = self._ensure_ext_field_on_collection(col)
+                if upgraded:
+                    col = Collection(collection_name, using=self.alias)
+                return col
 
             # Create collection schema
             fields = [
@@ -190,6 +345,10 @@ class MilvusConnection:
                 FieldSchema(name="kb_id", dtype=DataType.VARCHAR, max_length=64),
                 FieldSchema(name="doc_id", dtype=DataType.VARCHAR, max_length=64),
                 FieldSchema(name="tag_kwd", dtype=DataType.ARRAY, element_type=DataType.VARCHAR, max_capacity=50, max_length=128),
+                # ext_json: free-form extension text/JSON. Milvus VARCHAR hard cap is 65535;
+                # any longer content is truncated by the writer (insert()) with a WARN log.
+                # MySQL (LONGTEXT) and ES (text) keep the full content untouched.
+                FieldSchema(name="ext_json", dtype=DataType.VARCHAR, max_length=65535, default_value=""),
                 FieldSchema(name="vector", dtype=DataType.FLOAT_VECTOR, dim=vector_dim)
             ]
 
@@ -225,6 +384,8 @@ class MilvusConnection:
             "kb_id":   {"index_type": "INVERTED"},
             "doc_id":  {"index_type": "INVERTED"},
             "tag_kwd": {"index_type": "INVERTED"},
+            # ext_json: 用 LIKE / TEXT_MATCH 子串过滤需要 INVERTED；过滤命中率高时显著降低 brute-force
+            "ext_json": {"index_type": "INVERTED"},
         }
 
     def ensure_scalar_indexes(self, tenant_id: str) -> Dict[str, List[str]]:
@@ -245,9 +406,18 @@ class MilvusConnection:
                 collection = Collection(name, using=self.alias)
                 # 已建过的字段直接跳过（pymilvus 重复建会抛 IndexAlreadyExist）
                 existing = {idx.field_name for idx in collection.indexes}
-                todo = [f for f in target if f not in existing]
+                # 同时跳过 schema 里根本没有的字段：例如老 Milvus 版本不支持
+                # add_collection_field、collection 没 ext_json 字段时，建索引会抛
+                # "cannot create index on non-exist field"，把整个 ensure 流程带挂。
+                schema_fields = {f.name for f in collection.schema.fields}
+                todo = [f for f in target if f not in existing and f in schema_fields]
+                missing = [f for f in target if f not in schema_fields]
+                if missing:
+                    logger.debug(
+                        f"[ensure_scalar_indexes] {name}: skip indexes on fields missing from schema: {missing}"
+                    )
                 if not todo:
-                    logger.debug(f"[ensure_scalar_indexes] {name}: all scalar indexes present, skip")
+                    logger.debug(f"[ensure_scalar_indexes] {name}: all applicable scalar indexes present, skip")
                     continue
 
                 # 建索引前必须 release，否则部分 Milvus 版本会拒绝
@@ -257,10 +427,16 @@ class MilvusConnection:
                     pass
 
                 for field in todo:
-                    collection.create_index(field, target[field])
-                    logger.info(
-                        f"[ensure_scalar_indexes] {name}.{field} → {target[field]['index_type']}"
-                    )
+                    try:
+                        collection.create_index(field, target[field])
+                        logger.info(
+                            f"[ensure_scalar_indexes] {name}.{field} → {target[field]['index_type']}"
+                        )
+                    except Exception as fe:
+                        # 单个字段建索引失败不影响其它字段；把异常吞到字段粒度
+                        logger.warning(
+                            f"[ensure_scalar_indexes] {name}.{field} failed (non-fatal): {fe}"
+                        )
 
                 collection.load()
                 result[name] = todo
@@ -343,12 +519,22 @@ class MilvusConnection:
             if not collection:
                 return False
 
+            # Detect ext_json field on this collection — older collections created before
+            # the ext_json migration won't have it; in that case we skip writing it so the
+            # schema mismatch doesn't blow up the whole batch. Source-of-truth is ES anyway.
+            schema_field_names = {f.name for f in collection.schema.fields}
+            has_ext_field = "ext_json" in schema_field_names
+
             # Prepare data for insertion
             chunk_ids = []
             kb_ids = []
             doc_ids = []
             tag_kwds = []
+            ext_jsons = []
             vectors = []
+            ext_truncated = 0
+
+            EXT_JSON_MAX = 65530  # Milvus VARCHAR cap is 65535; leave 5 bytes of headroom for any encoding overhead
 
             for chunk in dim_matched:
                 chunk_ids.append(chunk["id"])
@@ -359,11 +545,28 @@ class MilvusConnection:
                 kb_ids.append(str(kb_id))
                 doc_ids.append(chunk.get("doc_id", ""))
                 tag_kwds.append(chunk.get("tag_kwd", []))
+                if has_ext_field:
+                    ext_val = chunk.get("ext_json", "") or ""
+                    if not isinstance(ext_val, str):
+                        ext_val = str(ext_val)
+                    if len(ext_val) > EXT_JSON_MAX:
+                        ext_truncated += 1
+                        ext_val = ext_val[:EXT_JSON_MAX]
+                    ext_jsons.append(ext_val)
                 vectors.append(chunk[vector_field])
+
+            if ext_truncated:
+                logger.warning(
+                    f"insert: truncated ext_json on {ext_truncated}/{len(dim_matched)} chunks "
+                    f"to {EXT_JSON_MAX} chars (Milvus VARCHAR cap). Full text remains intact in MySQL/ES."
+                )
 
             # Upsert into Milvus (true idempotency: same chunk_id overwrites,
             # no duplicates on resync or chunk update)
-            data = [chunk_ids, kb_ids, doc_ids, tag_kwds, vectors]
+            if has_ext_field:
+                data = [chunk_ids, kb_ids, doc_ids, tag_kwds, ext_jsons, vectors]
+            else:
+                data = [chunk_ids, kb_ids, doc_ids, tag_kwds, vectors]
             collection.upsert(data)
 
             logger.debug(

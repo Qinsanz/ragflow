@@ -17,9 +17,14 @@ export const useHandleUploadDocument = () => {
   const { runDocumentByIds } = useRunDocument();
 
   const onDocumentUploadOk = useCallback(
-    async ({ fileList, parseOnCreation, tags }: UploadFormSchemaType) => {
+    async ({
+      fileList,
+      parseOnCreation,
+      tags,
+      ext_json,
+    }: UploadFormSchemaType) => {
       if (fileList.length > 0) {
-        const ret = await uploadDocument({ fileList, tags });
+        const ret = await uploadDocument({ fileList, tags, ext_json });
         if (typeof ret?.message !== 'string') {
           return;
         }

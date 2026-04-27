@@ -154,6 +154,13 @@ class ESConnection(ESConnectionBase):
                 # Filter for documents where tag_kwd doesn't exist or is empty
                 bool_query.filter.append(Q("bool", must_not=Q("exists", field="tag_kwd")))
                 continue
+            # ext_tks: free-form text field, want substring/contains semantics, not term match
+            if k == "ext_tks" and isinstance(v, str) and v:
+                # match_phrase tolerates analyzed tokens; for stricter contains, callers can
+                # also pre-quote or wildcard. wildcard works on text via the .keyword subfield
+                # if mapped, otherwise match_phrase is the safe portable choice.
+                bool_query.filter.append(Q("match_phrase", **{k: v}))
+                continue
             if not v:
                 continue
             if isinstance(v, list):

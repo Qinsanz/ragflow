@@ -30,6 +30,7 @@ export interface IDocumentInfo {
   update_time: number;
   meta_fields?: Record<string, any>;
   tags?: string[];
+  ext_json?: string;
 }
 
 export interface IParserConfig {

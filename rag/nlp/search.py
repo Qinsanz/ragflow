@@ -80,6 +80,13 @@ class Dealer:
                 condition["tag_kwd"] = req["tag_kwd"]
             else:
                 condition["tag_kwd"] = req["tag_kwd"]
+        # ext_kw → ext_tks 子串包含过滤（free-form 扩展文本/JSON）
+        # ES 走 match_phrase，Infinity 走 LIKE / filter_fulltext，由后端 search 层特判
+        if "ext_kw" in req and req["ext_kw"]:
+            ext_kw = req["ext_kw"] if isinstance(req["ext_kw"], str) else str(req["ext_kw"])
+            ext_kw = ext_kw.strip()
+            if ext_kw:
+                condition["ext_tks"] = ext_kw
         return condition
 
     async def search(self, req, idx_names: str | list[str],

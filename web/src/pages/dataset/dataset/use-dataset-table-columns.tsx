@@ -20,12 +20,14 @@ import { ShowManageMetadataModalProps } from '../components/metedata/interface';
 import { DatasetActionCell } from './dataset-action-cell';
 import { ParseDropdownButton, ParsingStatusCell } from './parsing-status-cell';
 import { UseChangeDocumentParserShowType } from './use-change-document-parser';
+import { UseEditDocumentExtShowType } from './use-edit-document-ext';
 import { UseEditDocumentTagsShowType } from './use-edit-document-tags';
 import { UseRenameDocumentShowType } from './use-rename-document';
 
 type UseDatasetTableColumnsType = UseChangeDocumentParserShowType &
   UseRenameDocumentShowType &
-  UseEditDocumentTagsShowType & {
+  UseEditDocumentTagsShowType &
+  UseEditDocumentExtShowType & {
     showLog: (record: IDocumentInfo) => void;
     showManageMetadataModal: (config: ShowManageMetadataModalProps) => void;
   };
@@ -36,6 +38,7 @@ export function useDatasetTableColumns({
   showManageMetadataModal,
   showLog,
   showEditTagsModal,
+  showEditExtModal,
 }: UseDatasetTableColumnsType) {
   const { t } = useTranslation('translation', {
     keyPrefix: 'knowledgeDetails',
@@ -260,6 +263,35 @@ export function useDatasetTableColumns({
       },
     },
     {
+      accessorKey: 'ext_json',
+      header: t('extJson', '扩展'),
+      meta: { cellClassName: 'max-w-[15vw]' },
+      cell: ({ row }) => {
+        const value = (row.getValue('ext_json') as string) || '';
+        if (!value) {
+          return <div className="text-text-secondary text-xs">-</div>;
+        }
+        const preview = value.length > 30 ? value.slice(0, 30) + '…' : value;
+        const tooltip = value.length > 800 ? value.slice(0, 800) + '…' : value;
+        return (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className="inline-block max-w-full truncate text-xs text-text-secondary cursor-pointer"
+                onClick={() => showEditExtModal(row.original)}
+                title={value}
+              >
+                {preview}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-[40vw] whitespace-pre-wrap break-all font-mono text-xs">
+              {tooltip}
+            </TooltipContent>
+          </Tooltip>
+        );
+      },
+    },
+    {
       accessorKey: 'run',
       header: t('Parse'),
       // meta: { cellClassName: 'min-w-[20vw]' },
@@ -297,6 +329,7 @@ export function useDatasetTableColumns({
             record={record}
             showRenameModal={showRenameModal}
             showEditTagsModal={showEditTagsModal}
+            showEditExtModal={showEditExtModal}
           />
         );
       },

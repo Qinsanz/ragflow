@@ -11,8 +11,9 @@ import { IDocumentInfo } from '@/interfaces/database/document';
 import { formatFileSize } from '@/utils/common-util';
 import { formatDate } from '@/utils/date';
 import { downloadDocument } from '@/utils/file-util';
-import { Download, Eye, PenLine, Tag, Trash2 } from 'lucide-react';
+import { Braces, Download, Eye, PenLine, Tag, Trash2 } from 'lucide-react';
 import { useCallback } from 'react';
+import { UseEditDocumentExtShowType } from './use-edit-document-ext';
 import { UseEditDocumentTagsShowType } from './use-edit-document-tags';
 import { UseRenameDocumentShowType } from './use-rename-document';
 import { isParserRunning } from './utils';
@@ -29,8 +30,10 @@ export function DatasetActionCell({
   record,
   showRenameModal,
   showEditTagsModal,
+  showEditExtModal,
 }: { record: IDocumentInfo } & UseRenameDocumentShowType &
-  UseEditDocumentTagsShowType) {
+  UseEditDocumentTagsShowType &
+  UseEditDocumentExtShowType) {
   const { id, run, type } = record;
   const isRunning = isParserRunning(run);
   const isVirtualDocument = type === DocumentType.Virtual;
@@ -56,6 +59,10 @@ export function DatasetActionCell({
     showEditTagsModal(record);
   }, [record, showEditTagsModal]);
 
+  const handleEditExt = useCallback(() => {
+    showEditExtModal(record);
+  }, [record, showEditExtModal]);
+
   return (
     <div
       className="
@@ -77,6 +84,15 @@ export function DatasetActionCell({
         onClick={handleEditTags}
       >
         <Tag className="size-[1em]" />
+      </Button>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        disabled={isRunning}
+        onClick={handleEditExt}
+        title="编辑扩展参数"
+      >
+        <Braces className="size-[1em]" />
       </Button>
       <HoverCard>
         <HoverCardTrigger>

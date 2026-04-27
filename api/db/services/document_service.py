@@ -74,6 +74,7 @@ class DocumentService(CommonService):
             cls.model.update_time,
             cls.model.update_date,
             cls.model.tags,
+            cls.model.ext_json,
         ]
 
     @classmethod
@@ -128,7 +129,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False):
+    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False):
         fields = cls.get_cls_model_fields()
         if keywords:
             docs = (
@@ -157,6 +158,13 @@ class DocumentService(CommonService):
             docs = docs.where(cls.model.type.in_(types))
         if suffix:
             docs = docs.where(cls.model.suffix.in_(suffix))
+        # ext_json substring filter / empty / non-empty filter (SQL-side, big text 列在 DB 走 LIKE 比内存快)
+        if ext_keyword:
+            docs = docs.where(cls.model.ext_json.contains(ext_keyword))
+        if has_empty_ext and not has_non_empty_ext:
+            docs = docs.where((cls.model.ext_json.is_null(True)) | (cls.model.ext_json == ""))
+        elif has_non_empty_ext and not has_empty_ext:
+            docs = docs.where((cls.model.ext_json.is_null(False)) & (cls.model.ext_json != ""))
 
         # High performance tag filter: only query id and tags first, filter then query full fields
         filtered_doc_ids = None
@@ -289,7 +297,7 @@ class DocumentService(CommonService):
         if suffix:
             query = query.where(cls.model.suffix.in_(suffix))
 
-        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags)
+        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags, cls.model.ext_json)
         total = rows.count()
 
         suffix_counter = {}
@@ -355,6 +363,16 @@ class DocumentService(CommonService):
             else:
                 non_empty_tags_count += 1
 
+        # Count empty / non-empty ext_json (free-form extension text)
+        empty_ext_count = 0
+        non_empty_ext_count = 0
+        for row in rows:
+            ext_val = (row.ext_json or "").strip() if isinstance(row.ext_json, str) else ""
+            if ext_val:
+                non_empty_ext_count += 1
+            else:
+                empty_ext_count += 1
+
         return {
             "suffix": suffix_counter,
             "run_status": run_status_counter,
@@ -362,6 +380,8 @@ class DocumentService(CommonService):
             "tags": tags_counter,
             "empty_tags": {"count": empty_tags_count},
             "non_empty_tags": {"count": non_empty_tags_count},
+            "empty_ext": {"count": empty_ext_count},
+            "non_empty_ext": {"count": non_empty_ext_count},
         }, total
 
     @classmethod

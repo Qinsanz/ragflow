@@ -152,6 +152,31 @@ def sync_chunks_to_milvus(
     except Exception as ie:
         _log(f"[INDEX] ensure_scalar_indexes failed (non-fatal): {ie}", "WARNING")
 
+    # ── ext_json 字段补齐（Milvus 2.5+ add_collection_field，幂等） ─────
+    # 老 collection 升级前没有 ext_json 字段。在 sync 入口统一把字段加上，
+    # 这样 /api/v1/milvus/sync 一跑就能让历史数据也带上 ext_json，
+    # 用户不用执行 SQL 也不用 drop & recreate。
+    # 老版本 Milvus（<2.5）不支持 AddCollectionField → status=unsupported，
+    # 进程内"放弃缓存"会让后续不再重试，不刷日志。
+    try:
+        ext_field_status = settings.milvusConn.ensure_ext_field(tenant_id) or {}
+        for col, status in ext_field_status.items():
+            if status == "added":
+                _log(f"[EXT-FIELD] {col}: added ext_json VARCHAR(65535)")
+            elif status == "unsupported":
+                # INFO 级别，一次性提示；后续 sync 会被进程缓存挡住不再走到这里
+                _log(
+                    f"[EXT-FIELD] {col}: Milvus server <2.5 (no AddCollectionField). "
+                    f"ext_json 仅在 ES/MySQL 完整保存；要让 Milvus 副本也带 ext_json，"
+                    f"drop & resync 此 collection 即可。"
+                )
+            elif status == "failed":
+                _log(f"[EXT-FIELD] {col}: ensure_ext_field unexpected failure", "WARNING")
+            else:
+                _log(f"[EXT-FIELD] {col}: ext_json already present", "INFO")
+    except Exception as ee:
+        _log(f"[EXT-FIELD] ensure_ext_field failed (non-fatal): {ee}", "WARNING")
+
     # ── 构建查询 ──────────────────────────────────────────────
     query_filters = []
     if kb_ids:
@@ -161,7 +186,7 @@ def sync_chunks_to_milvus(
 
     es_query = {
         "query": {"bool": {"filter": query_filters}} if query_filters else {"match_all": {}},
-        "_source": ["kb_id", "doc_id", "tag_kwd", "knowledge_graph_kwd",
+        "_source": ["kb_id", "doc_id", "tag_kwd", "ext_tks", "knowledge_graph_kwd",
                     "content_with_weight", "q_*_vec"]
     }
 
@@ -198,11 +223,22 @@ def sync_chunks_to_milvus(
 
             for hit in batch:
                 source = hit["_source"]
+                # ext_tks 在 ES 里是 text 字段，可能存的是 string 或 list of analyzed tokens
+                # （取决于 _source 的回填情况），统一拉成 string 喂给 Milvus 的 ext_json VARCHAR。
+                _ext = source.get("ext_tks", "")
+                if isinstance(_ext, list):
+                    _ext = " ".join(str(x) for x in _ext)
+                elif _ext is None:
+                    _ext = ""
+                elif not isinstance(_ext, str):
+                    _ext = str(_ext)
+
                 chunk = {
                     "id": hit["_id"],
                     "kb_id": source.get("kb_id", ""),
                     "doc_id": source.get("doc_id", ""),
                     "tag_kwd": source.get("tag_kwd", []),
+                    "ext_json": _ext,
                     # 仅用于分类统计，不落 Milvus
                     "_kg_kwd": source.get("knowledge_graph_kwd", ""),
                     "_content_len": len(source.get("content_with_weight", "") or ""),
@@ -467,6 +503,101 @@ def sync_milvus_after_tag_update(
         # 失败时打 ERROR 让 ops 能在日志里 grep 出来手工 /api/v1/milvus/sync
         logger.error(
             f"[milvus tag sync] FAILED (non-fatal) tenant={tenant_id}, kb={kb_id}, "
+            f"docs={(len(doc_ids) if doc_ids else 'all')}: {e}",
+            exc_info=True,
+        )
+
+
+# ── ext_json 同步 ────────────────────────────────────────────────────────────
+# 与 tag sync 共用一个独立后台池，逻辑上同一类"管理面用户接口触发的副本回写"，
+# 但占用单独池避免被 tag sync 长任务阻塞。
+_EXT_SYNC_EXECUTOR = ThreadPoolExecutor(
+    max_workers=int(os.getenv("MILVUS_EXT_SYNC_WORKERS", "2") or "2"),
+    thread_name_prefix="milvus-ext-sync",
+)
+
+
+def submit_milvus_ext_sync(
+    tenant_id: str,
+    kb_id: Optional[str] = None,
+    doc_ids: Optional[List[str]] = None,
+) -> None:
+    """Fire-and-forget：把 Milvus ext_json 副本同步丢进后台线程池，**立即返回**。
+
+    用于 update_ext / bulk_update_ext。语义和 ``submit_milvus_tag_sync`` 一致：
+    ES 改完即可 200 返回，Milvus 同步在后台慢慢做。
+
+    失败语义、并发模型同 tag sync。任何异常都被吞掉，绝不抛给调用方。
+    """
+    try:
+        _EXT_SYNC_EXECUTOR.submit(
+            sync_milvus_after_ext_update, tenant_id, kb_id, doc_ids
+        )
+        logger.debug(
+            "[milvus ext sync] submitted async: "
+            f"tenant={tenant_id}, kb={kb_id}, "
+            f"docs={(len(doc_ids) if doc_ids else 'all')}"
+        )
+    except Exception as e:
+        logger.error(
+            f"[milvus ext sync] submit FAILED (non-fatal): tenant={tenant_id}, "
+            f"kb={kb_id}, docs={(len(doc_ids) if doc_ids else 'all')}: {e}",
+            exc_info=True,
+        )
+
+
+def sync_milvus_after_ext_update(
+    tenant_id: str,
+    kb_id: Optional[str] = None,
+    doc_ids: Optional[List[str]] = None,
+) -> None:
+    """ES ext_tks 更新后回写 Milvus 的 ext_json 字段（best-effort，绝不抛错）。
+
+    复用 :func:`sync_chunks_to_milvus`：从 ES 拉 chunk 的最新 ext_tks + 向量，
+    upsert 到 Milvus（按 chunk_id 幂等）。所以调用约定是 **ES 更新先成功，
+    然后调本函数**。
+
+    超过 64KB 的 ext_json 在 :func:`MilvusConnection.insert` 里截断到 65530，
+    并打 WARN log；MySQL/ES 仍保留完整内容，**不影响业务侧检索**。
+    """
+    try:
+        if not getattr(settings, "milvusConn", None) or not settings.milvusConn.enabled:
+            logger.debug(
+                "[milvus ext sync] Milvus disabled, skip "
+                f"(tenant={tenant_id}, kb={kb_id}, docs={len(doc_ids) if doc_ids else 'all'})"
+            )
+            return
+
+        # 强制 ES 刷新，原因同 sync_milvus_after_tag_update
+        if hasattr(settings.docStoreConn, "es"):
+            try:
+                from rag.nlp import search as _search
+                settings.docStoreConn.es.indices.refresh(index=_search.index_name(tenant_id))
+            except Exception as re:
+                logger.warning(f"[milvus ext sync] ES refresh failed (continuing): {re}")
+
+        kb_ids = [kb_id] if kb_id else None
+        result = sync_chunks_to_milvus(
+            tenant_id,
+            kb_ids=kb_ids,
+            doc_ids=doc_ids,
+        )
+        success = result.get("success", 0)
+        failed = result.get("failed", 0)
+        if failed:
+            logger.error(
+                f"[milvus ext sync] PARTIAL FAIL tenant={tenant_id}, kb={kb_id}, "
+                f"docs={(len(doc_ids) if doc_ids else 'all')}, "
+                f"success={success}, failed={failed} → 用 /api/v1/milvus/sync 重跑"
+            )
+        else:
+            logger.info(
+                f"[milvus ext sync] OK tenant={tenant_id}, kb={kb_id}, "
+                f"docs={(len(doc_ids) if doc_ids else 'all')}, success={success}"
+            )
+    except Exception as e:
+        logger.error(
+            f"[milvus ext sync] FAILED (non-fatal) tenant={tenant_id}, kb={kb_id}, "
             f"docs={(len(doc_ids) if doc_ids else 'all')}: {e}",
             exc_info=True,
         )

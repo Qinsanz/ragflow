@@ -180,6 +180,14 @@ class InfinityConnectionBase(DocStoreConnection):
                 # Filter for documents where tag_kwd is empty or doesn't exist
                 cond.append(f"({k} IS NULL OR {k} = '' OR {k} = '[]')")
                 continue
+            # ext_tks: free-form text field, want substring/contains semantics on a single string
+            if k == "ext_tks" and isinstance(v, str) and v:
+                item = v.replace("'", "''")
+                converted_field = self.convert_matching_field(k)
+                ft_cond = f"filter_fulltext('{converted_field}', '{item}')"
+                like_cond = f"{k} LIKE '%{item}%'"
+                cond.append(f"({ft_cond} OR {like_cond})")
+                continue
             if not v:
                 continue
             if self.field_keyword(k):

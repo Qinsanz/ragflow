@@ -232,6 +232,14 @@ const methods = {
     url: api.bulkUpdateDocumentTags,
     method: 'post',
   },
+  document_update_ext: {
+    url: api.updateDocumentExt,
+    method: 'post',
+  },
+  bulkUpdateDocumentExt: {
+    url: api.bulkUpdateDocumentExt,
+    method: 'post',
+  },
   // getMetaData: {
   //   url: getMetaData,
   //   method: 'get',
@@ -318,5 +326,21 @@ export const document_update_tags = ({
   doc_id: string;
   tags: string[];
 }) => request.post(api.updateDocumentTags, { doc_id, tags });
+
+export const document_update_ext = ({
+  doc_id,
+  ext_json,
+}: {
+  doc_id: string;
+  ext_json: string;
+}) => request.post(api.updateDocumentExt, { doc_id, ext_json });
+
+export const document_bulk_update_ext = ({
+  doc_ids,
+  ext_json,
+}: {
+  doc_ids: string[];
+  ext_json: string;
+}) => request.post(api.bulkUpdateDocumentExt, { doc_ids, ext_json });
 
 export default kbService;

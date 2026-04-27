@@ -24,6 +24,7 @@ import { MetadataType } from '../components/metedata/constant';
 import { useManageMetadata } from '../components/metedata/hooks/use-manage-modal';
 import { ManageMetadataModal } from '../components/metedata/manage-modal';
 import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
+import { BulkEditExtModal } from './bulk-edit-ext-modal';
 import { BulkEditTagsModal } from './bulk-edit-tags-modal';
 import { DatasetTable } from './dataset-table';
 import Generate from './generate-button/generate';
@@ -97,6 +98,11 @@ export default function Dataset() {
     hideBulkEditTagsModal,
     onTagsUpdateOk,
     bulkEditTagsLoading,
+    bulkEditExtVisible,
+    hideBulkEditExtModal,
+    onExtUpdateOk,
+    bulkEditExtLoading,
+    bulkEditExtSelectedIds,
   } = useBulkOperateDataset({
     documents,
     rowSelection,
@@ -306,6 +312,15 @@ export default function Dataset() {
             loading={bulkEditTagsLoading}
             hideModal={hideBulkEditTagsModal}
             knowledgeId={knowledgeBase?.id || ''}
+          />
+        )}
+        {bulkEditExtVisible && (
+          <BulkEditExtModal
+            visible={bulkEditExtVisible}
+            onOk={onExtUpdateOk}
+            loading={bulkEditExtLoading}
+            hideModal={hideBulkEditExtModal}
+            count={bulkEditExtSelectedIds.length}
           />
         )}
       </CardContent>

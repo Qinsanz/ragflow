@@ -7,6 +7,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Textarea } from '@/components/ui/textarea';
 import { useFetchTagList } from '@/hooks/use-knowledge-request';
 import { IModalProps } from '@/interfaces/common';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -23,6 +24,7 @@ function buildUploadFormSchema(t: TFunction) {
   const FormSchema = z.object({
     parseOnCreation: z.boolean().optional(),
     tags: z.array(z.string()).optional(),
+    ext_json: z.string().optional(),
     // Update schema to allow files with path property to handle folder uploads
     fileList: z
       .array(
@@ -61,6 +63,7 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
     defaultValues: {
       parseOnCreation: false,
       tags: [],
+      ext_json: '',
       fileList: [],
     },
   });
@@ -94,6 +97,21 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
               availableTags={availableTags}
               isLoading={tagsLoading}
               placeholder={t('fileManager.selectTags', 'Select tags...')}
+            />
+          )}
+        </RAGFlowFormItem>
+        <RAGFlowFormItem
+          name="ext_json"
+          label={t('fileManager.extJson', '扩展参数（JSON / 文本）')}
+        >
+          {(field) => (
+            <Textarea
+              {...field}
+              rows={4}
+              placeholder={t(
+                'fileManager.extJsonPlaceholder',
+                '自由文本 / JSON / 长链接 ...',
+              )}
             />
           )}
         </RAGFlowFormItem>

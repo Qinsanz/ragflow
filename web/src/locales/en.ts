@@ -329,6 +329,8 @@ Example: A 1 KB message with 1024-dim embedding uses ~9 KB. The 5 MB default lim
       enabled: 'Enable',
       disabled: 'Disable',
       bulkEditTags: 'Bulk edit tags',
+      bulkEditExt: 'Bulk set extension',
+      extJson: 'Extension',
       action: 'Action',
       parsingStatus: 'Parsing status',
       parsingStatusTip:
@@ -1498,6 +1500,16 @@ Example: Virtual Hosted Style`,
       setMode: 'Replace all tags',
       addMode: 'Add to existing tags',
       removeMode: 'Remove from existing tags',
+      extJson: 'Extension (JSON / Text)',
+      extJsonPlaceholder: 'Free-form JSON / text / long URL ...',
+      editExt: 'Edit Extension (JSON / Text)',
+      extHelp:
+        'Stored as a single LONGTEXT field (MySQL 4GB, ES text indexed for substring search, Milvus 64KB cap with auto-truncate).',
+      bulkSetExt: 'Set Extension (overwrite)',
+      bulkSetExtSubmit: 'Overwrite',
+      bulkSetExtHelp:
+        'Will overwrite ext_json on {{count}} selected document(s). Empty value clears it.',
+      chars: 'chars',
     },
     flow: {
       preprocess: {

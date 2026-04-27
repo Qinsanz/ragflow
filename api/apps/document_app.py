@@ -48,9 +48,18 @@ from common.constants import RetCode, VALID_TASK_STATUS, ParserType, TaskStatus
 from api.utils.web_utils import CONTENT_TYPE_MAP, apply_safe_file_response_headers, html2pdf, is_valid_url
 from deepdoc.parser.html_parser import RAGFlowHtmlParser
 from rag.nlp import search, rag_tokenizer
-from rag.utils.milvus_sync import submit_milvus_tag_sync
+from rag.utils.milvus_sync import submit_milvus_tag_sync, submit_milvus_ext_sync
 from common import settings
 from common.doc_store.doc_store_base import OrderByExpr
+
+
+# ── 自由文本 / 批量接口的护栏常量 ─────────────────────────────────────
+# 防止单条请求把全表带挂或 OOM 服务端。MySQL LONGTEXT 上限 4GB，
+# 但 ragflow 业务侧只是为了"长链接 + 一段 JSON"，1MB 足够覆盖 99.9% 场景。
+MAX_EXT_JSON_BYTES = 1 << 20  # 1 MiB
+# bulk 接口一次最多处理 1000 个 doc_id：每个 doc 6 次 DB/ES 调用，1000 个串行 ~6000 调用，
+# 超过会让请求线程长时间占用且 Milvus 异步同步任务也会堆。
+MAX_BULK_DOC_IDS = 1000
 
 
 def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str) -> set[str]:
@@ -145,6 +154,17 @@ async def upload():
         logging.error(f"Failed to parse tags: {e}")
         tags = []
 
+    # Get ext_json from form data (free-form text/JSON string)
+    ext_json = form.get("ext_json", "") or ""
+    if not isinstance(ext_json, str):
+        ext_json = ""
+    if len(ext_json.encode("utf-8")) > MAX_EXT_JSON_BYTES:
+        return get_json_result(
+            data=False,
+            message=f"ext_json too large (max {MAX_EXT_JSON_BYTES} bytes).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+
     file_objs = files.getlist("file")
     def _close_file_objs(objs):
         for obj in objs:
@@ -169,7 +189,7 @@ async def upload():
     if not check_kb_team_permission(kb, current_user.id):
         return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
 
-    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id, tags=tags)
+    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id, tags=tags, ext_json=ext_json)
     if err:
         files = [f[0] for f in files] if files else []
         return get_json_result(data=files, message="\n".join(err), code=RetCode.SERVER_ERROR)
@@ -351,6 +371,12 @@ async def list_docs():
     tags = req.get("tags", [])
     has_empty_tags = req.get("has_empty_tags", False)
     has_non_empty_tags = req.get("has_non_empty_tags", False)
+    ext_keyword = req.get("ext_keyword", "")
+    if ext_keyword is not None and not isinstance(ext_keyword, str):
+        ext_keyword = str(ext_keyword)
+    ext_keyword = (ext_keyword or "").strip()
+    has_empty_ext = req.get("has_empty_ext", False)
+    has_non_empty_ext = req.get("has_non_empty_ext", False)
     metadata_condition = req.get("metadata_condition", {}) or {}
     metadata = req.get("metadata", {}) or {}
     if isinstance(metadata, dict) and metadata.get("empty_metadata"):
@@ -421,6 +447,9 @@ async def list_docs():
             tags_filter=tags,
             has_empty_tags=has_empty_tags,
             has_non_empty_tags=has_non_empty_tags,
+            ext_keyword=ext_keyword,
+            has_empty_ext=has_empty_ext,
+            has_non_empty_ext=has_non_empty_ext,
         )
 
         if create_time_from or create_time_to:
@@ -1117,7 +1146,7 @@ async def update_tags():
 
         # Update document metadata in ES/Infinity.
         #
-        # 修复祖传 bug：
+        # 修复祖传 bug（同 update_ext 注释）：
         # - meta_fields mapping 是 type=object（见 conf/doc_meta_es_mapping.json），
         #   原来传 json.dumps() 字符串会让 bulk 请求 HTTP 200 但 items 内含 mapping
         #   error 被吞掉，结果 doc_meta 索引一直是空的；重新解析时拿不回 tags
@@ -1211,6 +1240,12 @@ async def bulk_update_tags():
 
     if not isinstance(doc_ids, list) or len(doc_ids) == 0:
         return get_json_result(data=False, message="doc_ids must be a non-empty array.", code=RetCode.ARGUMENT_ERROR)
+    if len(doc_ids) > MAX_BULK_DOC_IDS:
+        return get_json_result(
+            data=False,
+            message=f"doc_ids exceeds bulk limit (max {MAX_BULK_DOC_IDS} per request).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
 
     if set_mode and (not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags)):
         return get_json_result(data=False, message="Tags must be an array of strings.", code=RetCode.ARGUMENT_ERROR)
@@ -1325,6 +1360,201 @@ async def bulk_update_tags():
         # bucket → 1 个后台任务，不会把池子打爆。
         for (tenant_id, kb_id), grouped_doc_ids in milvus_sync_buckets.items():
             submit_milvus_tag_sync(tenant_id, kb_id, grouped_doc_ids)
+
+        return get_json_result(data={"updated_count": updated_count})
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/update_ext", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("doc_id")
+async def update_ext():
+    """Update the free-form extension JSON/text on a single document.
+
+    Mirrors update_tags but for the ext_json column (LONGTEXT) and the chunk
+    ext_tks field. Overwrite-only — pass an empty string to clear.
+    """
+    req = await get_request_json()
+    doc_id = req["doc_id"]
+    ext_json = req.get("ext_json", "")
+    if ext_json is None:
+        ext_json = ""
+    if not isinstance(ext_json, str):
+        return get_json_result(data=False, message="ext_json must be a string.", code=RetCode.ARGUMENT_ERROR)
+    if len(ext_json.encode("utf-8")) > MAX_EXT_JSON_BYTES:
+        return get_json_result(
+            data=False,
+            message=f"ext_json too large (max {MAX_EXT_JSON_BYTES} bytes).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+    if not DocumentService.accessible(doc_id, current_user.id):
+        return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+    try:
+        e, doc = DocumentService.get_by_id(doc_id)
+        if not e:
+            return get_data_error_result(message="Document not found!")
+
+        # 1. Update MySQL ext_json
+        DocumentService.update_by_id(doc_id, {"ext_json": ext_json})
+
+        # Get tenant_id / kb_id
+        doc_info = Document.select(Document, Knowledgebase.tenant_id).join(
+            Knowledgebase, on=(Knowledgebase.id == Document.kb_id)
+        ).where(Document.id == doc_id).first()
+        if not doc_info:
+            return get_data_error_result(message="Document not found!")
+        tenant_id = doc_info.knowledgebase.tenant_id
+        kb_id = doc_info.kb_id
+
+        # 2. Update DocMetadata (meta_fields.ext_json) so that re-parse picks it up.
+        #
+        # 关键点：
+        # - meta_fields 在 ESConnection.create_doc_meta_idx 建出来的索引里 mapping
+        #   是 type=object（见 conf/doc_meta_es_mapping.json）。直接传 dict 才能写入；
+        #   原版 update_tags 里写的 json.dumps(...) 实际上会让 ES bulk 报 mapping 错误
+        #   把整条 doc 拒掉（HTTP 200 但 items 内含 error），所以 doc_meta 索引一直是空的。
+        # - ESConnection.insert(docs, index, knowledgebase_id) 会把每条 doc 的 kb_id
+        #   字段强行覆盖成第三个参数（见 rag/utils/es_conn.py:283）。所以必须把真实
+        #   kb_id 作为第三个参数传，不能传空串。
+        try:
+            existing_meta = DocMetadataService.get_document_metadata(doc_id) or {}
+            existing_meta["ext_json"] = ext_json
+            meta_index_name = f"ragflow_doc_meta_{tenant_id}"
+            if not settings.docStoreConn.index_exist(meta_index_name, ""):
+                settings.docStoreConn.create_doc_meta_idx(meta_index_name)
+            meta_doc = {
+                "id": doc_id,
+                "kb_id": kb_id,
+                "meta_fields": existing_meta,  # dict, NOT json.dumps()
+            }
+            insert_errs = settings.docStoreConn.insert([meta_doc], meta_index_name, kb_id)
+            if insert_errs:
+                logging.error(f"DocMeta upsert returned errors for doc {doc_id}: {insert_errs}")
+        except Exception as meta_e:
+            logging.error(f"Failed to update document metadata ext_json for doc {doc_id}: {meta_e}")
+
+        # 3. Update chunk ext_tks
+        es_updated = False
+        try:
+            index_name = search.index_name(tenant_id)
+            logging.info(f"Updating chunk ext_tks for doc {doc_id}, index={index_name}, kb_id={kb_id}, len={len(ext_json)}")
+            settings.docStoreConn.update(
+                {"doc_id": doc_id, "kb_id": kb_id},
+                {"ext_tks": ext_json},
+                index_name,
+                kb_id,
+            )
+            es_updated = True
+        except Exception as chunk_e:
+            logging.error(f"Failed to update chunk ext_tks for doc {doc_id}: {chunk_e}")
+
+        # 4. Async Milvus sync (fire-and-forget)
+        if es_updated:
+            submit_milvus_ext_sync(tenant_id, kb_id, [doc_id])
+
+        return get_json_result(data=True)
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_update_ext", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("doc_ids")
+async def bulk_update_ext():
+    """Bulk overwrite ext_json on multiple documents.
+
+    Request JSON:
+        {
+            "doc_ids": ["doc_id_1", "doc_id_2", ...],
+            "ext_json": "<free-form text/JSON>"  // overwrite-only
+        }
+    """
+    req = await get_request_json()
+    doc_ids = req["doc_ids"]
+    ext_json = req.get("ext_json", "")
+    if ext_json is None:
+        ext_json = ""
+    if not isinstance(ext_json, str):
+        return get_json_result(data=False, message="ext_json must be a string.", code=RetCode.ARGUMENT_ERROR)
+    if len(ext_json.encode("utf-8")) > MAX_EXT_JSON_BYTES:
+        return get_json_result(
+            data=False,
+            message=f"ext_json too large (max {MAX_EXT_JSON_BYTES} bytes).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+    if not isinstance(doc_ids, list) or len(doc_ids) == 0:
+        return get_json_result(data=False, message="doc_ids must be a non-empty array.", code=RetCode.ARGUMENT_ERROR)
+    if len(doc_ids) > MAX_BULK_DOC_IDS:
+        return get_json_result(
+            data=False,
+            message=f"doc_ids exceeds bulk limit (max {MAX_BULK_DOC_IDS} per request).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+
+    for doc_id in doc_ids:
+        if not DocumentService.accessible(doc_id, current_user.id):
+            return get_json_result(data=False, message=f"No authorization for document {doc_id}.", code=RetCode.AUTHENTICATION_ERROR)
+
+    try:
+        updated_count = 0
+        from collections import defaultdict
+        milvus_sync_buckets: "dict[tuple[str, str], list[str]]" = defaultdict(list)
+
+        for doc_id in doc_ids:
+            e, doc = DocumentService.get_by_id(doc_id)
+            if not e:
+                continue
+
+            DocumentService.update_by_id(doc_id, {"ext_json": ext_json})
+
+            doc_info = Document.select(Document, Knowledgebase.tenant_id, Knowledgebase.id.alias("kb_id")).join(
+                Knowledgebase, on=(Knowledgebase.id == Document.kb_id)
+            ).where(Document.id == doc_id).first()
+            if not doc_info:
+                continue
+            tenant_id = doc_info.knowledgebase.tenant_id
+            kb_id = doc_info.kb_id
+
+            # 同 update_ext 的注释：meta_fields 必须是 dict 不能是字符串；
+            # insert 第三个参数会被覆盖到 kb_id 字段，所以传真实 kb_id。
+            try:
+                existing_meta = DocMetadataService.get_document_metadata(doc_id) or {}
+                existing_meta["ext_json"] = ext_json
+                meta_index_name = f"ragflow_doc_meta_{tenant_id}"
+                if not settings.docStoreConn.index_exist(meta_index_name, ""):
+                    settings.docStoreConn.create_doc_meta_idx(meta_index_name)
+                meta_doc = {
+                    "id": doc_id,
+                    "kb_id": kb_id,
+                    "meta_fields": existing_meta,  # dict, NOT json.dumps()
+                }
+                insert_errs = settings.docStoreConn.insert([meta_doc], meta_index_name, kb_id)
+                if insert_errs:
+                    logging.error(f"DocMeta upsert returned errors for doc {doc_id}: {insert_errs}")
+            except Exception as meta_e:
+                logging.error(f"Failed to update doc metadata ext_json for doc {doc_id}: {meta_e}")
+
+            chunk_es_updated = False
+            try:
+                index_name = search.index_name(tenant_id)
+                settings.docStoreConn.update(
+                    {"doc_id": doc_id, "kb_id": kb_id},
+                    {"ext_tks": ext_json},
+                    index_name,
+                    kb_id,
+                )
+                chunk_es_updated = True
+            except Exception as chunk_e:
+                logging.error(f"Failed to update chunk ext_tks for doc {doc_id}: {chunk_e}")
+
+            if chunk_es_updated:
+                milvus_sync_buckets[(tenant_id, kb_id)].append(doc_id)
+
+            updated_count += 1
+
+        for (tenant_id, kb_id), grouped_doc_ids in milvus_sync_buckets.items():
+            submit_milvus_ext_sync(tenant_id, kb_id, grouped_doc_ids)
 
         return get_json_result(data={"updated_count": updated_count})
     except Exception as e:

@@ -911,6 +911,7 @@ class Document(DataBaseModel):
 
     content_hash = CharField(max_length=32, null=True, help_text="xxhash128 of document content for change detection", default="", index=True)
     tags = ListField(default=[], help_text="document tags", index=False)
+    ext_json = LongTextField(null=True, default="", help_text="document extension JSON/text (free-form, supports long content)")
 
     run = CharField(max_length=1, null=True, help_text="start to run processing or cancel.(1: run it; 2: cancel)", default="0", index=True)
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
@@ -1546,6 +1547,7 @@ def migrate_db():
     alter_db_add_column(migrator, "memory", "tenant_llm_id", IntegerField(null=True, help_text="id in tenant_llm", index=True))
     alter_db_add_column(migrator, "user_canvas_version", "release", BooleanField(null=False, help_text="is released", default=False, index=True))
     alter_db_add_column(migrator, "document", "tags", ListField(default=[], help_text="document tags", index=False))
+    alter_db_add_column(migrator, "document", "ext_json", LongTextField(null=True, default="", help_text="document extension JSON/text"))
     logging.disable(logging.NOTSET)
     # this is after re-enabling logging to allow logging changed user emails
     migrate_add_unique_email(migrator)

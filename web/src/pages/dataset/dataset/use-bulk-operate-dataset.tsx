@@ -10,6 +10,7 @@ import {
 } from '@/hooks/use-document-request';
 import { IDocumentInfo } from '@/interfaces/database/document';
 import {
+  LucideBraces,
   LucideCircleX,
   LucideCylinder,
   LucidePlayCircle,
@@ -22,6 +23,7 @@ import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { DocumentType, RunningStatus } from './constant';
+import { useBulkEditExt } from './use-bulk-edit-ext';
 import { useBulkEditTags } from './use-bulk-edit-tags';
 
 export function useBulkOperateDataset({
@@ -48,6 +50,14 @@ export function useBulkOperateDataset({
     onTagsUpdateOk,
     bulkEditTagsLoading,
   } = useBulkEditTags();
+  const {
+    bulkEditExtVisible,
+    showBulkEditExtModal,
+    hideBulkEditExtModal,
+    onExtUpdateOk,
+    bulkEditExtLoading,
+    selectedDocumentIds: bulkEditExtSelectedIds,
+  } = useBulkEditExt();
 
   const chunkNum = useMemo(() => {
     if (!documents.length) {
@@ -154,6 +164,12 @@ export function useBulkOperateDataset({
       onClick: () => showBulkEditTagsModal(selectedRowKeys),
     },
     {
+      id: 'bulk-edit-ext',
+      label: t('knowledgeDetails.bulkEditExt', '批量设置扩展'),
+      icon: <LucideBraces />,
+      onClick: () => showBulkEditExtModal(selectedRowKeys),
+    },
+    {
       id: 'batch-metadata',
       label: t('knowledgeDetails.metadata.metadata'),
       icon: <LucideCylinder />,
@@ -182,5 +198,10 @@ export function useBulkOperateDataset({
     hideBulkEditTagsModal,
     onTagsUpdateOk,
     bulkEditTagsLoading,
+    bulkEditExtVisible,
+    hideBulkEditExtModal,
+    onExtUpdateOk,
+    bulkEditExtLoading,
+    bulkEditExtSelectedIds,
   };
 }

@@ -64,14 +64,17 @@ export const useUploadNextDocument = () => {
   } = useMutation<
     ResponseType<IDocumentInfo[]>,
     Error,
-    { fileList: File[]; tags?: string[] }
+    { fileList: File[]; tags?: string[]; ext_json?: string }
   >({
     mutationKey: [DocumentApiAction.UploadDocument],
-    mutationFn: async ({ fileList, tags }) => {
+    mutationFn: async ({ fileList, tags, ext_json }) => {
       const formData = new FormData();
       formData.append('kb_id', id!);
       if (tags && tags.length > 0) {
         formData.append('tags', JSON.stringify(tags));
+      }
+      if (ext_json && ext_json.length > 0) {
+        formData.append('ext_json', ext_json);
       }
       fileList.forEach((file: any) => {
         formData.append('file', file);

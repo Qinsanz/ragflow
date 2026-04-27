@@ -298,14 +298,31 @@ async def build_chunks(task, progress_callback):
     if task["pagerank"]:
         doc[PAGERANK_FLD] = int(task["pagerank"])
 
-    # Read tags from DocMetadata and set to chunk
+    # Read tags / ext_json from DocMetadata and set to chunk
     try:
         from api.db.services.doc_metadata_service import DocMetadataService
         meta = DocMetadataService.get_document_metadata(task["doc_id"])
         if meta and meta.get("tags"):
             doc["tag_kwd"] = meta["tags"]
+        if meta and meta.get("ext_json"):
+            # ext_json is a free-form text/JSON string; store under ext_tks (full-text analyzer)
+            doc["ext_tks"] = meta["ext_json"]
     except Exception:
-        logging.exception("Failed to read tags from DocMetadata")
+        logging.exception("Failed to read tags / ext_json from DocMetadata")
+
+    # Fallback: if metadata index has not been populated yet (tags / ext_json never edited
+    # via the dedicated endpoints), still pull from MySQL Document row so the chunk gets
+    # whatever was set at upload time.
+    try:
+        if "ext_tks" not in doc:
+            from api.db.services.document_service import DocumentService as _DS
+            ok, _doc = _DS.get_by_id(task["doc_id"])
+            if ok:
+                _ext = getattr(_doc, "ext_json", "") or ""
+                if _ext:
+                    doc["ext_tks"] = _ext
+    except Exception:
+        logging.exception("Failed to read ext_json from MySQL Document row")
 
     st = timer()
 

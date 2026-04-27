@@ -35,10 +35,12 @@ import { pick } from 'lodash';
 import { useMemo } from 'react';
 import { ShowManageMetadataModalProps } from '../components/metedata/interface';
 import ProcessLogModal from '../process-log-modal';
+import { EditExtModal } from './edit-ext-modal/index.tsx';
 import { EditTagsModal } from './edit-tags-modal/index.tsx';
 import { useShowLog } from './hooks';
 import { useChangeDocumentParser } from './use-change-document-parser';
 import { useDatasetTableColumns } from './use-dataset-table-columns';
+import { useEditDocumentExt } from './use-edit-document-ext/index';
 import { useEditDocumentTags } from './use-edit-document-tags/index';
 import { useRenameDocument } from './use-rename-document';
 
@@ -94,6 +96,15 @@ export function DatasetTable({
     editTagsLoading,
   } = useEditDocumentTags();
 
+  const {
+    editExtVisible,
+    initialExt,
+    hideEditExtModal,
+    onExtUpdateOk,
+    showEditExtModal,
+    editExtLoading,
+  } = useEditDocumentExt();
+
   // const {
   //   hideSetMetaModal,
   //   setMetaVisible,
@@ -109,6 +120,7 @@ export function DatasetTable({
     showManageMetadataModal,
     showLog,
     showEditTagsModal,
+    showEditExtModal,
   });
 
   const currentPagination = useMemo(() => {
@@ -233,6 +245,16 @@ export function DatasetTable({
           hideModal={hideEditTagsModal}
           initialValue={initialTags}
           knowledgeId={knowledgeId}
+        />
+      )}
+
+      {editExtVisible && (
+        <EditExtModal
+          visible={editExtVisible}
+          onOk={onExtUpdateOk}
+          loading={editExtLoading}
+          hideModal={hideEditExtModal}
+          initialValue={initialExt}
         />
       )}
 
