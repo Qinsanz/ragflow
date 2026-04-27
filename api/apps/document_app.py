@@ -1115,7 +1115,15 @@ async def update_tags():
         existing_meta = DocMetadataService.get_document_metadata(doc_id)
         old_tags = existing_meta.get("tags", [])
 
-        # Update document metadata in ES/Infinity
+        # Update document metadata in ES/Infinity.
+        #
+        # 修复祖传 bug：
+        # - meta_fields mapping 是 type=object（见 conf/doc_meta_es_mapping.json），
+        #   原来传 json.dumps() 字符串会让 bulk 请求 HTTP 200 但 items 内含 mapping
+        #   error 被吞掉，结果 doc_meta 索引一直是空的；重新解析时拿不回 tags
+        #   导致 chunk 上 tag_kwd 丢失。
+        # - ESConnection.insert 的第三个参数会强行覆盖 doc 的 kb_id 字段（见
+        #   rag/utils/es_conn.py:283），传空串会让 kb_id 变成 ""。
         try:
             # Get tenant and kb information
             index_name = f"ragflow_doc_meta_{tenant_id}"
@@ -1128,15 +1136,17 @@ async def update_tags():
             if not settings.docStoreConn.index_exist(index_name, ""):
                 settings.docStoreConn.create_doc_meta_idx(index_name)
 
-            # Prepare metadata document
+            # Prepare metadata document — meta_fields 必须是 dict，不能 json.dumps
             meta_doc = {
                 "id": doc_id,
                 "kb_id": kb_id,
-                "meta_fields": json.dumps(existing_meta)
+                "meta_fields": existing_meta,
             }
 
-            # Upsert the metadata (ES insert uses 'index' which is upsert behavior)
-            settings.docStoreConn.insert([meta_doc], index_name, "")
+            # Upsert the metadata；第三个参数传真实 kb_id，不传空串
+            insert_errs = settings.docStoreConn.insert([meta_doc], index_name, kb_id)
+            if insert_errs:
+                logging.error(f"DocMeta upsert returned errors for doc {doc_id}: {insert_errs}")
         except Exception as meta_e:
             logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
@@ -1261,7 +1271,9 @@ async def bulk_update_tags():
             existing_meta = DocMetadataService.get_document_metadata(doc_id)
             old_tags = existing_meta.get("tags", [])
 
-            # Update document metadata in ES/Infinity
+            # Update document metadata in ES/Infinity（修复同 update_tags：meta_fields
+            # 必须是 dict 不能是字符串；insert 第三个参数会被覆盖到 kb_id 字段，
+            # 传空串会污染 kb_id）。
             try:
                 # Get tenant and kb information
                 index_name = f"ragflow_doc_meta_{tenant_id}"
@@ -1274,15 +1286,17 @@ async def bulk_update_tags():
                 if not settings.docStoreConn.index_exist(index_name, ""):
                     settings.docStoreConn.create_doc_meta_idx(index_name)
 
-                # Prepare metadata document
+                # Prepare metadata document — meta_fields 必须是 dict
                 meta_doc = {
                     "id": doc_id,
                     "kb_id": kb_id,
-                    "meta_fields": json.dumps(existing_meta)
+                    "meta_fields": existing_meta,
                 }
 
-                # Upsert the metadata (ES insert uses 'index' which is upsert behavior)
-                settings.docStoreConn.insert([meta_doc], index_name, "")
+                # Upsert the metadata；第三个参数传真实 kb_id
+                insert_errs = settings.docStoreConn.insert([meta_doc], index_name, kb_id)
+                if insert_errs:
+                    logging.error(f"DocMeta upsert returned errors for doc {doc_id}: {insert_errs}")
             except Exception as meta_e:
                 logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
