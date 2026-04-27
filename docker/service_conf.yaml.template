@@ -52,7 +52,9 @@ seekdb:
     host: '${SEEKDB_HOST:-seekdb}'
     port: ${SEEKDB_PORT:-2881}
 redis:
-  db: 1
+  # Redis 逻辑库号。部署使用默认值 1；本地调试可通过 REDIS_DB 环境变量切到 2/3 等独立库，
+  # 避免和测试/生产环境共用同一个 db 时争抢 task 队列消息。
+  db: ${REDIS_DB:-1}
   username: '${REDIS_USERNAME:-}'
   password: '${REDIS_PASSWORD:-infini_rag_flow}'
   host: '${REDIS_HOST:-redis}:6379'

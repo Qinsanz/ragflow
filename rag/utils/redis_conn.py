@@ -124,10 +124,24 @@ class RedisDB:
 
     def __open__(self):
         try:
+            # Redis 库号优先级：环境变量 REDIS_DB > service_conf.yaml redis.db > 默认 1。
+            # 本地调试场景：开发机 export REDIS_DB=2，就能用一个独立的库，不会和
+            # 测试/生产环境（默认 db 1）抢同一个 task 队列里的消息。
+            import os as _os
+            env_db = _os.environ.get("REDIS_DB")
+            if env_db is not None and env_db.strip() != "":
+                try:
+                    db_index = int(env_db)
+                except ValueError:
+                    logging.warning(f"REDIS_DB env var '{env_db}' is not an int, falling back to config")
+                    db_index = int(self.config.get("db", 1))
+            else:
+                db_index = int(self.config.get("db", 1))
+
             conn_params = {
                 "host": self.config["host"].split(":")[0],
                 "port": int(self.config.get("host", ":6379").split(":")[1]),
-                "db": int(self.config.get("db", 1)),
+                "db": db_index,
                 "decode_responses": True,
             }
             username = self.config.get("username")
@@ -136,6 +150,7 @@ class RedisDB:
             password = self.config.get("password")
             if password:
                 conn_params["password"] = password
+            logging.info(f"Redis connecting to {conn_params['host']}:{conn_params['port']} db={conn_params['db']}")
 
             self.REDIS = redis.StrictRedis(**conn_params)
 
