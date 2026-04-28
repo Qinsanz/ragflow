@@ -71,7 +71,7 @@ type UpdateKBRequest struct {
 	KBID         string                 `json:"kb_id" binding:"required"`
 	Name         string                 `json:"name" binding:"required"`
 	Description  *string                `json:"description"`
-	ParserID     string                 `json:"parser_id" binding:"required"`
+	ParserID     *string                `json:"parser_id,omitempty"`
 	TagID        *string                `json:"tag_id,omitempty"`
 	Permission   *string                `json:"permission,omitempty"`
 	Language     *string                `json:"language,omitempty"`
@@ -240,7 +240,10 @@ func (s *KnowledgebaseService) UpdateKB(req *UpdateKBRequest, userID string) (ma
 	// Build updates
 	updates := map[string]interface{}{
 		"name":      name,
-		"parser_id": req.ParserID,
+	}
+	// 兼容部分更新：未传 parser_id 时保持旧值，避免重命名场景被迫回传全量字段造成覆盖
+	if req.ParserID != nil {
+		updates["parser_id"] = strings.TrimSpace(*req.ParserID)
 	}
 
 	if req.Description != nil {
