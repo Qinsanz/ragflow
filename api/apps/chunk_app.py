@@ -146,8 +146,18 @@ async def set():
     if "important_kwd" in req:
         if not isinstance(req["important_kwd"], list):
             return get_data_error_result(message="`important_kwd` should be a list")
-        d["important_kwd"] = req["important_kwd"]
-        d["important_tks"] = rag_tokenizer.tokenize(" ".join(req["important_kwd"]))
+        # lowercase + dedup,与 task_executor 写入侧及候选关键词查询接口口径一致
+        seen = set()
+        kwds = []
+        for k in req["important_kwd"]:
+            if not isinstance(k, str):
+                continue
+            n = k.strip().lower()
+            if n and n not in seen:
+                seen.add(n)
+                kwds.append(n)
+        d["important_kwd"] = kwds
+        d["important_tks"] = rag_tokenizer.tokenize(" ".join(kwds))
     if "question_kwd" in req:
         if not isinstance(req["question_kwd"], list):
             return get_data_error_result(message="`question_kwd` should be a list")
@@ -330,10 +340,21 @@ async def create():
     d = {"id": chunck_id, "content_ltks": rag_tokenizer.tokenize(req["content_with_weight"]),
          "content_with_weight": req["content_with_weight"]}
     d["content_sm_ltks"] = rag_tokenizer.fine_grained_tokenize(d["content_ltks"])
-    d["important_kwd"] = req.get("important_kwd", [])
-    if not isinstance(d["important_kwd"], list):
+    raw_imp = req.get("important_kwd", [])
+    if not isinstance(raw_imp, list):
         return get_data_error_result(message="`important_kwd` is required to be a list")
-    d["important_tks"] = rag_tokenizer.tokenize(" ".join(d["important_kwd"]))
+    # lowercase + dedup
+    seen = set()
+    kwds = []
+    for k in raw_imp:
+        if not isinstance(k, str):
+            continue
+        n = k.strip().lower()
+        if n and n not in seen:
+            seen.add(n)
+            kwds.append(n)
+    d["important_kwd"] = kwds
+    d["important_tks"] = rag_tokenizer.tokenize(" ".join(kwds))
     d["question_kwd"] = req.get("question_kwd", [])
     if not isinstance(d["question_kwd"], list):
         return get_data_error_result(message="`question_kwd` is required to be a list")

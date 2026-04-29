@@ -38,7 +38,7 @@ from api.db.services.tenant_llm_service import TenantLLMService
 from api.db.services.task_service import TaskService, queue_tasks, cancel_all_task_of
 from api.db.joint_services.tenant_model_service import get_model_config_by_id, get_tenant_default_model_by_type, get_model_config_by_type_and_name
 from common.metadata_utils import meta_filter, convert_conditions
-from api.utils.api_utils import check_duplicate_ids, construct_json_result, get_error_data_result, get_parser_config, get_result, server_error_response, token_required, \
+from api.utils.api_utils import apikey_required, check_duplicate_ids, construct_json_result, get_error_data_result, get_parser_config, get_result, server_error_response, token_required, \
     get_request_json
 from rag.app.qa import beAdoc, rmPrefix
 from rag.app.tag import label_question
@@ -50,6 +50,50 @@ from common.constants import RetCode, LLMType, ParserType, TaskStatus, FileSourc
 from common import settings
 
 MAXIMUM_OF_UPLOADING_FILES = 256
+
+
+def _normalize_kwds(kwds):
+    """lowercase + 去重 + 去空,与 task_executor 写入侧及候选关键词查询接口口径一致。"""
+    if not kwds:
+        return []
+    seen = set()
+    out = []
+    for k in kwds:
+        if not isinstance(k, str):
+            continue
+        n = k.strip().lower()
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def _resolve_tz(tz_str):
+    """Parse `tz` query param into a tzinfo, or None for "use server local".
+
+    Accepts:
+      - "" / None        → None (server local time)
+      - IANA name        → e.g. "Asia/Shanghai", "UTC"
+      - Fixed offset     → e.g. "+08:00", "-05:30", "+0000"
+
+    Raises ValueError on invalid input.
+    """
+    if not tz_str:
+        return None
+    s = tz_str.strip()
+    m = re.match(r"^([+-])(\d{1,2}):?(\d{2})?$", s)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hh = int(m.group(2))
+        mm = int(m.group(3) or 0)
+        if hh > 14 or mm >= 60:
+            raise ValueError(f"tz offset out of range: {tz_str}")
+        return datetime.timezone(sign * datetime.timedelta(hours=hh, minutes=mm))
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(s)
+    except Exception as e:
+        raise ValueError(f"unrecognized tz: {tz_str} ({e})")
 
 
 class Chunk(BaseModel):
@@ -1169,6 +1213,174 @@ async def list_chunks(tenant_id, dataset_id, document_id):
     return get_result(data=res)
 
 
+@manager.route("/datasets/<dataset_id>/keyword_candidates", methods=["GET"])  # noqa: F821
+@apikey_required
+async def list_keyword_candidates(tenant_id, dataset_id):
+    """
+    List candidate keywords aggregated from chunks' `important_kwd` field for a dataset.
+
+    See docs/qh/keyword_candidates_api.md (RAGFlow side) /
+        docs/2026-04-29-ragflow-keyword-candidates-api.md (maxkb4j side) for full spec.
+
+    Path:
+      - dataset_id: single id, or comma-separated ids (e.g. "kb1,kb2")
+
+    Query params:
+      - page (int, default 1)
+      - page_size (int, default 30, max 200)
+      - order_by ("latest" | "frequency", default "latest")
+      - keyword (string, optional, lowercase substring filter)
+      - document_id (string, optional, single id or comma-separated ids)
+      - tz (string, optional, IANA name like "Asia/Shanghai" or fixed offset
+            like "+08:00"; default = server local time)
+
+    Auth: same as /tokenizer/query_analyze (apikey_required).
+    Backend: ES only (Infinity / OB / Milvus not supported here).
+    """
+    dataset_ids = [s.strip() for s in (dataset_id or "").split(",") if s.strip()]
+    if not dataset_ids:
+        return get_error_data_result(message="`dataset_id` is required")
+    for kb in dataset_ids:
+        if not KnowledgebaseService.accessible(kb_id=kb, user_id=tenant_id):
+            return get_error_data_result(message=f"You don't own the dataset {kb}.")
+
+    req = request.args
+    try:
+        page = int(req.get("page", 1))
+        page_size = int(req.get("page_size", 30))
+    except (TypeError, ValueError):
+        return get_error_data_result(message="`page` and `page_size` must be integers")
+    if page < 1:
+        return get_error_data_result(message="`page` must be >= 1")
+    if page_size < 1 or page_size > 200:
+        return get_error_data_result(message="`page_size` must be between 1 and 200")
+
+    order_by = req.get("order_by", "latest")
+    if order_by not in ("latest", "frequency"):
+        return get_error_data_result(message="`order_by` must be `latest` or `frequency`")
+
+    keyword_filter = (req.get("keyword") or "").strip().lower()
+    document_ids = [s.strip() for s in (req.get("document_id") or "").split(",") if s.strip()]
+
+    try:
+        tzinfo = _resolve_tz(req.get("tz") or "")
+    except ValueError as e:
+        return get_error_data_result(
+            message=f"`tz` invalid: {e}. Use IANA name (e.g. Asia/Shanghai) or offset (e.g. +08:00)."
+        )
+
+    MAX_BUCKETS = 2000
+
+    idx_nm = search.index_name(tenant_id)
+    if not any(settings.docStoreConn.index_exist(idx_nm, kb) for kb in dataset_ids):
+        return get_result(data={"total": 0, "page": page, "page_size": page_size, "candidates": []})
+
+    es_client = getattr(settings.docStoreConn, "es", None)
+    if es_client is None:
+        return get_error_data_result(
+            message="keyword_candidates only supports Elasticsearch backend"
+        )
+
+    filters = [
+        {"terms" if len(dataset_ids) > 1 else "term":
+            {"kb_id": dataset_ids if len(dataset_ids) > 1 else dataset_ids[0]}},
+        {"exists": {"field": "important_kwd"}},
+    ]
+    if document_ids:
+        filters.append({
+            "terms" if len(document_ids) > 1 else "term":
+                {"doc_id": document_ids if len(document_ids) > 1 else document_ids[0]}
+        })
+    if keyword_filter:
+        # important_kwd 是 keyword 类型,wildcard 子串匹配。已在写入端 lowercase。
+        filters.append({"wildcard": {"important_kwd": f"*{keyword_filter}*"}})
+
+    sort_clause = {"latest": "desc"} if order_by == "latest" else {"_count": "desc"}
+
+    body = {
+        "size": 0,
+        "query": {"bool": {"filter": filters}},
+        "aggs": {
+            "keywords": {
+                "terms": {
+                    "field": "important_kwd",
+                    "size": MAX_BUCKETS,
+                    "order": sort_clause,
+                },
+                "aggs": {
+                    "latest": {"max": {"field": "create_timestamp_flt"}},
+                    "doc_count_distinct": {"cardinality": {"field": "doc_id"}},
+                    "sample_docs": {
+                        "top_hits": {
+                            "size": 3,
+                            "_source": ["doc_id", "docnm_kwd"],
+                            "sort": [{"create_timestamp_flt": "desc"}],
+                        }
+                    },
+                },
+            }
+        },
+    }
+
+    try:
+        res = es_client.search(index=idx_nm, body=body, timeout="60s")
+    except Exception as e:
+        logging.exception("keyword_candidates aggregation failed")
+        return server_error_response(e)
+
+    buckets = res.get("aggregations", {}).get("keywords", {}).get("buckets", []) or []
+
+    # wildcard 过滤工作在 chunk 维度:只要 chunk 里任何一个 important_kwd 命中 *keyword*,
+    # 该 chunk 就入选,terms 聚合会把 chunk 里所有 important_kwd 值都展成 bucket。
+    # 因此在 bucket 维度再二次过滤,保证返回的 keyword 本身就含子串。
+    if keyword_filter:
+        buckets = [b for b in buckets if keyword_filter in str(b.get("key", "")).lower()]
+
+    total = len(buckets)
+
+    start = (page - 1) * page_size
+    end = start + page_size
+    page_buckets = buckets[start:end]
+
+    candidates = []
+    for b in page_buckets:
+        sample_docs = []
+        seen_doc_ids = set()
+        hits = b.get("sample_docs", {}).get("hits", {}).get("hits", []) or []
+        for hit in hits:
+            src = hit.get("_source", {}) or {}
+            doc_id_v = src.get("doc_id", "")
+            if not doc_id_v or doc_id_v in seen_doc_ids:
+                continue
+            seen_doc_ids.add(doc_id_v)
+            sample_docs.append({
+                "document_id": doc_id_v,
+                "document_name": src.get("docnm_kwd", ""),
+            })
+
+        latest_v = b.get("latest", {}).get("value")
+        last_updated_ts = float(latest_v) if latest_v is not None else None
+        last_updated_str = (
+            datetime.datetime.fromtimestamp(last_updated_ts, tz=tzinfo).strftime("%Y-%m-%d %H:%M:%S")
+            if last_updated_ts is not None else None
+        )
+        candidates.append({
+            "keyword": b.get("key", ""),
+            "frequency": int(b.get("doc_count", 0)),
+            "doc_count": int(b.get("doc_count_distinct", {}).get("value", 0)),
+            "last_updated": last_updated_ts,
+            "last_updated_str": last_updated_str,
+            "sample_documents": sample_docs,
+        })
+
+    return get_result(data={
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "candidates": candidates,
+    })
+
+
 @manager.route(  # noqa: F821
     "/datasets/<dataset_id>/documents/<document_id>/chunks", methods=["POST"]
 )
@@ -1259,8 +1471,8 @@ async def add_chunk(tenant_id, dataset_id, document_id):
         "content_with_weight": req["content"],
     }
     d["content_sm_ltks"] = rag_tokenizer.fine_grained_tokenize(d["content_ltks"])
-    d["important_kwd"] = req.get("important_keywords", [])
-    d["important_tks"] = rag_tokenizer.tokenize(" ".join(req.get("important_keywords", [])))
+    d["important_kwd"] = _normalize_kwds(req.get("important_keywords", []))
+    d["important_tks"] = rag_tokenizer.tokenize(" ".join(d["important_kwd"]))
     d["question_kwd"] = [str(q).strip() for q in req.get("questions", []) if str(q).strip()]
     d["question_tks"] = rag_tokenizer.tokenize("\n".join(req.get("questions", [])))
     d["create_time"] = str(datetime.datetime.now()).replace("T", " ")[:19]
@@ -1492,8 +1704,8 @@ async def update_chunk(tenant_id, dataset_id, document_id, chunk_id):
     if "important_keywords" in req:
         if not isinstance(req["important_keywords"], list):
             return get_error_data_result("`important_keywords` should be a list")
-        d["important_kwd"] = req.get("important_keywords", [])
-        d["important_tks"] = rag_tokenizer.tokenize(" ".join(req["important_keywords"]))
+        d["important_kwd"] = _normalize_kwds(req.get("important_keywords", []))
+        d["important_tks"] = rag_tokenizer.tokenize(" ".join(d["important_kwd"]))
     if "questions" in req:
         if not isinstance(req["questions"], list):
             return get_error_data_result("`questions` should be a list")

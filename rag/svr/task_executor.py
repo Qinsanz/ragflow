@@ -383,7 +383,15 @@ async def build_chunks(task, progress_callback):
                     cached = await keyword_extraction(chat_mdl, d["content_with_weight"], topn)
                 set_llm_cache(chat_mdl.llm_name, d["content_with_weight"], cached, "keywords", {"topn": topn})
             if cached:
-                d["important_kwd"] = cached.split(",")
+                # 兼容 LLM 用中英文逗号/分号/顿号/换行混排;lowercase + dedup,与候选关键词查询接口口径一致
+                seen = set()
+                kwds = []
+                for k in re.split(r"[,，;；、\r\n]+", cached):
+                    n = k.strip().lower()
+                    if n and n not in seen:
+                        seen.add(n)
+                        kwds.append(n)
+                d["important_kwd"] = kwds
                 d["important_tks"] = rag_tokenizer.tokenize(" ".join(d["important_kwd"]))
             return
 
@@ -752,8 +760,16 @@ async def run_dataflow(task: dict):
             del ck["questions"]
         if "keywords" in ck:
             if "important_tks" not in ck:
-                ck["important_kwd"] = ck["keywords"].split(",")
-                ck["important_tks"] = rag_tokenizer.tokenize(str(ck["keywords"]))
+                # 同 doc_keyword_extraction 口径,放宽分隔符
+                seen = set()
+                kwds = []
+                for k in re.split(r"[,，;；、\r\n]+", ck["keywords"]):
+                    n = k.strip().lower()
+                    if n and n not in seen:
+                        seen.add(n)
+                        kwds.append(n)
+                ck["important_kwd"] = kwds
+                ck["important_tks"] = rag_tokenizer.tokenize(" ".join(kwds))
             del ck["keywords"]
         if "summary" in ck:
             if "content_ltks" not in ck:
