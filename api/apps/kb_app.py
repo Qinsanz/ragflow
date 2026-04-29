@@ -81,7 +81,7 @@ async def create():
 
 @manager.route('/update', methods=['post'])  # noqa: F821
 @login_required
-@validate_request("kb_id", "name", "description", "parser_id")
+@validate_request("kb_id", "name")
 @not_allowed_parameters("id", "tenant_id", "created_by", "create_time", "update_time", "create_date", "update_date", "created_by")
 async def update():
     req = await get_request_json()
@@ -94,6 +94,17 @@ async def update():
         return get_data_error_result(
             message=f"Dataset name length is {len(update_dict['name'])} which is large than {DATASET_NAME_LIMIT}")
     update_dict["name"] = update_dict["name"].strip()
+    e, kb = KnowledgebaseService.get_by_id(update_dict["kb_id"])
+    if not e:
+        return get_data_error_result(
+            message="Can't find this dataset!")
+
+    # 兼容部分更新：未传字段保持旧值，避免重命名时覆盖 tag_id 等信息
+    if "parser_id" not in update_dict or update_dict.get("parser_id") is None:
+        update_dict["parser_id"] = kb.parser_id
+    if "description" not in update_dict or update_dict.get("description") is None:
+        update_dict["description"] = kb.description
+
     if settings.DOC_ENGINE_INFINITY:
         parser_id = update_dict.get("parser_id")
         if isinstance(parser_id, str) and parser_id.lower() == "tag":
@@ -122,10 +133,8 @@ async def update():
                 data=False, message='Only owner of dataset authorized for this operation.',
                 code=RetCode.OPERATING_ERROR)
 
-        e, kb = KnowledgebaseService.get_by_id(update_dict["kb_id"])
-
         # Rename folder in FileService
-        if e and update_dict["name"].lower() != kb.name.lower():
+        if update_dict["name"].lower() != kb.name.lower():
             FileService.filter_update(
                 [
                     File.tenant_id == kb.tenant_id,
@@ -135,10 +144,6 @@ async def update():
                 ],
                 {"name": update_dict["name"]},
             )
-
-        if not e:
-            return get_data_error_result(
-                message="Can't find this dataset!")
 
         if update_dict["name"].lower() != kb.name.lower() \
                 and len(
