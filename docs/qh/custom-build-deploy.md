@@ -48,20 +48,55 @@ unset http_proxy https_proxy no_proxy
 
 ## 4. 构建镜像
 
+### 4.1 首次构建前准备：预拉 `infiniflow/ragflow_deps`（强烈推荐）
+
+Dockerfile STEP 7 用 `--mount=type=bind,from=infiniflow/ragflow_deps:latest` 挂载一个 ~550MB 的依赖镜像（deepdoc 模型等）。两个坑必须先解决：
+
+**坑 1：代理走 docker.io 限速严重**
+
+代理本身能跑 2.8 MB/s（用 cloudflare 测试集），但代理 → docker.io CDN 这条路被对端单连接限速到 **~240 KiB/s**，拉这个 550MB 镜像要 38 分钟。
+
+**坑 2：`--mount=from=...` 默认忽略本地缓存**
+
+普通 `FROM` 默认 `--pull=missing`（本地有就不拉），但 `--mount=type=bind,from=...` 行为更接近 `--pull=newer`，**就算本地已 tag 也会去 registry 重新校验/拉取**。
+
+**正确流程**：从国内镜像源（daocloud / 1ms.run）预拉 → tag 成 `docker.io/...` 路径 → build 时加 `--pull=never`。
+
 ```bash
-docker build -f Dockerfile -t ragflow:qh \
+# 不带代理，从 1ms.run 拉（实测 ~820 KiB/s，大约 10 分钟）
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+podman pull docker.1ms.run/infiniflow/ragflow_deps:latest
+
+# tag 成 docker.io 路径（metadata 操作，零拷贝），让 Dockerfile 短名 `infiniflow/ragflow_deps`
+# 通过 unqualified-search-registries 解析到 docker.io 时命中本地
+podman tag docker.1ms.run/infiniflow/ragflow_deps:latest \
+            docker.io/infiniflow/ragflow_deps:latest
+
+# 验证
+podman images | grep ragflow_deps
+# 应该看到 docker.io/infiniflow/ragflow_deps  latest  <id>  ...
+```
+
+> 同样的预拉技巧适用于 `ubuntu:24.04` 等基础镜像；若网络慢，先 `podman pull docker.1ms.run/library/ubuntu:24.04 && podman tag ... docker.io/library/ubuntu:24.04`。
+
+### 4.2 构建命令
+
+```bash
+podman build --pull=never -f Dockerfile -t ragflow:qh \
   --build-arg http_proxy=http://192.168.0.177:10808 \
   --build-arg https_proxy=http://192.168.0.177:10808 \
   --build-arg no_proxy=gitee.com \
   .
 ```
 
+> **`--pull=never` 是关键**：整个 build 过程不去 registry 拉镜像，只用本地已有的（包括 4.1 预拉的 ragflow_deps 和已有的 ubuntu:24.04）。**没加这个参数，STEP 7 就会忽略本地 tag 重新走 docker.io 慢拉。**
+>
 > `no_proxy=gitee.com` 避免代理干扰 gitee 的 TLS 连接（graspologic 依赖从 gitee 拉取）。
 
 **备用命令（代理不可用时）**：使用国内镜像源，同时清除历史代理缓存：
 
 ```bash
-docker build -f Dockerfile -t ragflow:qh \
+podman build --pull=never -f Dockerfile -t ragflow:qh \
   --build-arg http_proxy="" \
   --build-arg https_proxy="" \
   --build-arg HTTP_PROXY="" \
@@ -98,14 +133,14 @@ export https_proxy=http://192.168.0.177:10808
 export no_proxy="localhost,127.0.0.1,192.168.0.*,10.0.0.0/8"
 
 # 重新构建（有代理时）
-docker build -f Dockerfile -t ragflow:qh \
+podman build --pull=never -f Dockerfile -t ragflow:qh \
   --build-arg http_proxy=http://192.168.0.177:10808 \
   --build-arg https_proxy=http://192.168.0.177:10808 \
   --build-arg no_proxy=gitee.com \
   .
 
 # 重新构建（无代理/代理失效时，使用国内镜像源）
-docker build -f Dockerfile -t ragflow:qh \
+podman build --pull=never -f Dockerfile -t ragflow:qh \
   --build-arg http_proxy="" \
   --build-arg https_proxy="" \
   --build-arg HTTP_PROXY="" \
