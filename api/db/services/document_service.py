@@ -129,7 +129,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False):
+    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False, ids=None):
         fields = cls.get_cls_model_fields()
         if keywords:
             docs = (
@@ -152,6 +152,10 @@ class DocumentService(CommonService):
 
         if doc_ids:
             docs = docs.where(cls.model.id.in_(doc_ids))
+        if ids:
+            # Java 侧按 doc id 批量拉取场景;与 doc_ids 同时存在时,SQL 引擎在
+            # WHERE 子句层 AND 叠加(两个独立的 id IN (...) 条件)
+            docs = docs.where(cls.model.id.in_(ids))
         if run_status:
             docs = docs.where(cls.model.run.in_(run_status))
         if types:

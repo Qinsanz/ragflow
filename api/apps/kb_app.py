@@ -48,7 +48,7 @@ from api.utils.api_utils import get_json_result
 from api.utils.tenant_utils import ensure_tenant_model_id_for_params
 from rag.nlp import search
 from rag.utils.milvus_sync import submit_milvus_tag_sync
-from api.constants import DATASET_NAME_LIMIT
+from api.constants import DATASET_NAME_LIMIT, MAX_ID_LIST_SIZE
 from rag.utils.redis_conn import REDIS_CONN
 from common.constants import RetCode, PipelineTaskType, StatusEnum, VALID_TASK_STATUS, FileSource, LLMType, PAGERANK_FLD
 from common import settings
@@ -263,6 +263,19 @@ async def list_kbs():
     else:
         tag_ids = []
 
+    # ids 支持 list[str] 或 "id1,id2,id3" 字符串,供 Java 侧批量按 KB id 拉取
+    ids = req.get("ids", args.get("ids", []))
+    if isinstance(ids, str):
+        ids = [s.strip() for s in ids.split(",") if s.strip()]
+    elif isinstance(ids, list):
+        ids = [str(s).strip() for s in ids if s is not None and str(s).strip()]
+    else:
+        ids = []
+    if len(ids) > MAX_ID_LIST_SIZE:
+        return get_data_error_result(
+            message=f"`ids` size must be <= {MAX_ID_LIST_SIZE} (got {len(ids)})"
+        )
+
     owner_ids = req.get("owner_ids", [])
     try:
         # 标签筛选场景按业务要求返回全部匹配项，不受分页参数影响
@@ -275,12 +288,14 @@ async def list_kbs():
             tenants = [m["tenant_id"] for m in tenants]
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, query_page,
-                query_page_size, orderby, desc, keywords, parser_id, tag_ids)
+                query_page_size, orderby, desc, keywords, parser_id, tag_ids,
+                ids=ids)
         else:
             tenants = owner_ids
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, 0,
-                0, orderby, desc, keywords, parser_id, tag_ids)
+                0, orderby, desc, keywords, parser_id, tag_ids,
+                ids=ids)
             kbs = [kb for kb in kbs if kb["tenant_id"] in tenants]
             total = len(kbs)
             if not ignore_pagination and page_number and items_per_page:

@@ -136,7 +136,8 @@ class KnowledgebaseService(CommonService):
     def get_by_tenant_ids(cls, joined_tenant_ids, user_id,
                           page_number, items_per_page,
                           orderby, desc, keywords,
-                          parser_id=None, tag_ids=None
+                          parser_id=None, tag_ids=None,
+                          ids=None,
                           ):
         # Get knowledge bases by tenant IDs with pagination and filtering
         # Args:
@@ -188,6 +189,9 @@ class KnowledgebaseService(CommonService):
             kbs = kbs.where(cls.model.parser_id == parser_id)
         if tag_ids:
             kbs = kbs.where(cls.model.tag_id.in_(tag_ids))
+        if ids:
+            # Java 侧批量按 KB id 拉取场景
+            kbs = kbs.where(cls.model.id.in_(ids))
         if desc:
             kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
         else:

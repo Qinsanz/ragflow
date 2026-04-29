@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from quart import request, make_response
 from api.apps import current_user, login_required
 from api.common.check_team_permission import check_kb_team_permission
-from api.constants import FILE_NAME_LEN_LIMIT, IMG_BASE64_PREFIX
+from api.constants import FILE_NAME_LEN_LIMIT, IMG_BASE64_PREFIX, MAX_ID_LIST_SIZE
 from api.db import VALID_FILE_TYPES, FileType
 from api.db.db_models import Task, Document, Knowledgebase
 from api.db.services import duplicate_name
@@ -371,6 +371,19 @@ async def list_docs():
     tags = req.get("tags", [])
     has_empty_tags = req.get("has_empty_tags", False)
     has_non_empty_tags = req.get("has_non_empty_tags", False)
+
+    # ids 支持 list[str] 或 "id1,id2" 字符串,供 Java 侧按 doc id 批量拉取
+    ids = req.get("ids", [])
+    if isinstance(ids, str):
+        ids = [s.strip() for s in ids.split(",") if s.strip()]
+    elif isinstance(ids, list):
+        ids = [str(s).strip() for s in ids if s is not None and str(s).strip()]
+    else:
+        ids = []
+    if len(ids) > MAX_ID_LIST_SIZE:
+        return get_data_error_result(
+            message=f"`ids` size must be <= {MAX_ID_LIST_SIZE} (got {len(ids)})"
+        )
     ext_keyword = req.get("ext_keyword", "")
     if ext_keyword is not None and not isinstance(ext_keyword, str):
         ext_keyword = str(ext_keyword)
@@ -450,6 +463,7 @@ async def list_docs():
             ext_keyword=ext_keyword,
             has_empty_ext=has_empty_ext,
             has_non_empty_ext=has_non_empty_ext,
+            ids=ids,
         )
 
         if create_time_from or create_time_to:

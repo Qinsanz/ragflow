@@ -26,3 +26,8 @@ DATASET_NAME_LIMIT = 128
 FILE_NAME_LEN_LIMIT = 255
 MEMORY_NAME_LIMIT = 128
 MEMORY_SIZE_LIMIT = 10*1024*1024 # Byte
+
+# id_list 类批量过滤参数(/v1/kb/list、/v1/document/list 等)单次最大长度。
+# MySQL `max_allowed_packet` (默认 4MB) 与 Postgres 65535 参数上限远高于此值;
+# 5000 足以覆盖单 KB 全量文档批量回查场景,同时挡住误传 / 恶意打满 IN 子句。
+MAX_ID_LIST_SIZE = 5000
