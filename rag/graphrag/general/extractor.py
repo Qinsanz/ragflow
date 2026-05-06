@@ -78,7 +78,9 @@ class Extractor:
                     raise TaskCanceledException(f"Task {task_id} was cancelled")
             try:
                 response = asyncio.run(self._llm.async_chat(system_msg[0]["content"], hist, conf))
-                response = re.sub(r"^.*</think>", "", response[0], flags=re.DOTALL)
+                raw_text = response[0] if isinstance(response, (list, tuple)) and len(response) > 0 else str(response)
+                logging.warning(f"[GRAPHRAG-DIAG llm={self._llm.llm_name}] raw_len={len(raw_text)} raw_repr={raw_text[:500]!r}")
+                response = re.sub(r"^.*</think>", "", raw_text, flags=re.DOTALL)
                 if response.find("**ERROR**") >= 0:
                     raise Exception(response)
                 set_llm_cache(self._llm.llm_name, system, response, history, gen_conf)
