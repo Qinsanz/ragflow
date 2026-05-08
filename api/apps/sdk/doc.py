@@ -18,6 +18,7 @@ import json
 import logging
 import pathlib
 import re
+from collections.abc import Sequence
 from io import BytesIO
 
 import xxhash
@@ -50,6 +51,7 @@ from common.constants import RetCode, LLMType, ParserType, TaskStatus, FileSourc
 from common import settings
 
 MAXIMUM_OF_UPLOADING_FILES = 256
+_MAX_EXT_JSON_BYTES = 1 << 20  # 1 MiB, aligned with document_app upload
 
 
 def _normalize_kwds(kwds):
@@ -209,23 +211,129 @@ async def upload(dataset_id, tenant_id):
     err, files = FileService.upload_document(kb, file_objs, tenant_id, parent_path=form.get("parent_path"))
     if err:
         return get_result(message="\n".join(err), code=RetCode.SERVER_ERROR)
-    # rename key's name
     renamed_doc_list = []
     for file in files:
-        doc = file[0]
-        key_mapping = {
-            "chunk_num": "chunk_count",
-            "kb_id": "dataset_id",
-            "token_num": "token_count",
-            "parser_id": "chunk_method",
-        }
-        renamed_doc = {}
-        for key, value in doc.items():
-            new_key = key_mapping.get(key, key)
-            renamed_doc[new_key] = value
-        renamed_doc["run"] = "UNSTART"
-        renamed_doc_list.append(renamed_doc)
+        renamed_doc_list.append(_sdk_uploaded_doc_to_response_row(file[0]))
     return get_result(data=renamed_doc_list)
+
+
+def _sdk_uploaded_doc_to_response_row(doc):
+    key_mapping = {
+        "chunk_num": "chunk_count",
+        "kb_id": "dataset_id",
+        "token_num": "token_count",
+        "parser_id": "chunk_method",
+    }
+    renamed_doc = {}
+    for key, value in doc.items():
+        new_key = key_mapping.get(key, key)
+        renamed_doc[new_key] = value
+    renamed_doc["run"] = "UNSTART"
+    return renamed_doc
+
+
+def _normalize_sdk_tags_payload(raw):
+    """Normalize ``tags`` from JSON / Java clients for ``stored_upload/finalize``.
+
+    Quart/Werkzeug or other stacks may deserialize JSON arrays to ``tuple`` or list-like
+    types where ``isinstance(x, list)`` is false; strict checks then dropped tags to ``[]``.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                return _normalize_sdk_tags_payload(parsed)
+            except json.JSONDecodeError:
+                return [s]
+        return [s]
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        try:
+            return [str(x) for x in raw]
+        except (TypeError, ValueError):
+            return []
+    return []
+
+
+@manager.route("/datasets/<dataset_id>/documents/stored_upload/slot", methods=["POST"])  # noqa: F821
+@token_required
+async def allocate_stored_upload_slot(dataset_id, tenant_id):
+    """Reserve doc_id + storage location for an out-of-band upload (e.g. gateway multipart merge)."""
+    req = await get_request_json()
+    raw_filename = (req.get("filename") or "").strip()
+    if not raw_filename:
+        return get_error_data_result(message="filename is required", code=RetCode.ARGUMENT_ERROR)
+    if len(raw_filename.encode("utf-8")) > FILE_NAME_LEN_LIMIT:
+        return get_error_data_result(
+            message=f"File name must be {FILE_NAME_LEN_LIMIT} bytes or less.",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+    e, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not e:
+        raise LookupError(f"Can't find the dataset with ID {dataset_id}!")
+    if kb.tenant_id != tenant_id:
+        return get_error_data_result(message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+    parent_path = req.get("parent_path")
+    try:
+        slot = FileService.allocate_stored_upload_slot(kb, raw_filename, parent_path=parent_path)
+    except Exception as e:
+        return server_error_response(e)
+    return get_result(data=slot)
+
+
+@manager.route("/datasets/<dataset_id>/documents/stored_upload/finalize", methods=["POST"])  # noqa: F821
+@token_required
+async def finalize_stored_upload(dataset_id, tenant_id):
+    """Create the document row after the object bytes exist at the reserved location."""
+    req = await get_request_json()
+    doc_id = req.get("doc_id") or ""
+    location = req.get("location") or ""
+    name = (req.get("name") or "").strip()
+    if not doc_id or not location or not name:
+        return get_error_data_result(
+            message='doc_id, location and name are required',
+            code=RetCode.ARGUMENT_ERROR,
+        )
+    tags = _normalize_sdk_tags_payload(req.get("tags"))
+    ext_json = req.get("ext_json", "") or ""
+    if not isinstance(ext_json, str):
+        ext_json = ""
+    if len(ext_json.encode("utf-8")) > _MAX_EXT_JSON_BYTES:
+        return get_result(
+            message=f"ext_json too large (max {_MAX_EXT_JSON_BYTES} bytes).",
+            code=RetCode.ARGUMENT_ERROR,
+        )
+    e, kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not e:
+        raise LookupError(f"Can't find the dataset with ID {dataset_id}!")
+    if kb.tenant_id != tenant_id:
+        return get_error_data_result(message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+    try:
+        doc = await thread_pool_exec(
+            FileService.finalize_stored_upload,
+            kb,
+            tenant_id,
+            doc_id,
+            location,
+            name,
+            tags=tags,
+            ext_json=ext_json,
+        )
+    except FileNotFoundError as e:
+        return get_error_data_result(message=str(e), code=RetCode.ARGUMENT_ERROR)
+    except ValueError as e:
+        return get_error_data_result(message=str(e), code=RetCode.ARGUMENT_ERROR)
+    except Exception as e:
+        return server_error_response(e)
+    return get_result(data=[_sdk_uploaded_doc_to_response_row(doc)])
 
 
 @manager.route("/datasets/<dataset_id>/documents/<document_id>", methods=["PUT"])  # noqa: F821
@@ -318,7 +426,7 @@ async def update_doc(tenant_id, dataset_id, document_id):
             )
         for d in DocumentService.query(name=req["name"], kb_id=doc.kb_id):
             if d.name == req["name"]:
-                return get_error_data_result(message="Duplicated document name in the same dataset.")
+                return get_error_data_result(message="存在重名请修改文件名")
         if not DocumentService.update_by_id(document_id, {"name": req["name"]}):
             return get_error_data_result(message="Database error (Document rename)!")
 

@@ -33,6 +33,7 @@ from api.db.db_utils import bulk_insert_into_db
 from api.db.services.common_service import CommonService, retry_deadlock_operation
 from api.db.services.knowledgebase_service import KnowledgebaseService
 from api.db.services.doc_metadata_service import DocMetadataService
+from api.db.services.user_service import UserService
 from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp, get_format_time
 from common.constants import LLMType, ParserType, StatusEnum, TaskStatus, SVR_CONSUMER_GROUP_NAME
@@ -786,6 +787,9 @@ class DocumentService(CommonService):
     @classmethod
     @DB.connection_context()
     def accessible4deletion(cls, doc_id, user_id):
+        # 超级用户可删除任意租户下的文档（不依赖 UserTenant 与 kb.created_by 的关联）
+        if UserService.is_admin(user_id):
+            return cls.model.select(cls.model.id).where(cls.model.id == doc_id).first() is not None
         docs = (
             cls.model.select(cls.model.id)
             .join(Knowledgebase, on=(Knowledgebase.id == cls.model.kb_id))

@@ -288,7 +288,7 @@ async def create():
             return get_data_error_result(message="Can't find this dataset!")
 
         if DocumentService.query(name=req["name"], kb_id=kb_id):
-            return get_data_error_result(message="Duplicated document name in the same dataset.")
+            return get_data_error_result(message="存在重名请修改文件名")
 
         kb_root_folder = FileService.get_kb_folder(kb.tenant_id)
         if not kb_root_folder:
@@ -863,7 +863,7 @@ async def rename():
 
             for d in DocumentService.query(name=req["name"], kb_id=doc.kb_id):
                 if d.name == req["name"]:
-                    return get_data_error_result(message="Duplicated document name in the same dataset.")
+                    return get_data_error_result(message="存在重名请修改文件名")
 
             if not DocumentService.update_by_id(req["doc_id"], {"name": req["name"]}):
                 return get_data_error_result(message="Database error (Document rename)!")

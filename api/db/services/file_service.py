@@ -516,6 +516,96 @@ class FileService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def allocate_stored_upload_slot(cls, kb, raw_filename: str, parent_path: str | None = None):
+        """Reserve a logical storage path and document id before an external writer uploads bytes.
+
+        The caller must write the full object to ``STORAGE_IMPL`` at ``(kb.id, location)``
+        and then invoke :meth:`finalize_stored_upload` with the same identifiers.
+        """
+        DocumentService.check_doc_health(kb.tenant_id, raw_filename)
+        filename = raw_filename
+        safe_parent_path = sanitize_path(parent_path)
+        location = filename if not safe_parent_path else f"{safe_parent_path}/{filename}"
+        if settings.STORAGE_IMPL.obj_exist(kb.id, location):
+            raise ValueError("NAME_CONFLICT")
+        # Reserve the object key before any DB row exists, so concurrent slots do not
+        # pick the same logical location while duplicate_name still sees no document.
+        settings.STORAGE_IMPL.put(kb.id, location, b"")
+        doc_id = get_uuid()
+        return {"doc_id": doc_id, "location": location, "name": filename}
+
+    @classmethod
+    @DB.connection_context()
+    def finalize_stored_upload(
+        cls,
+        kb,
+        user_id,
+        doc_id: str,
+        location: str,
+        name: str,
+        tags: list | None = None,
+        ext_json: str | None = None,
+        src: str = "local",
+    ):
+        """Insert document metadata after ``STORAGE_IMPL`` already holds the blob at ``location``."""
+        if DocumentService.get_by_id(doc_id)[0]:
+            raise ValueError("doc_id already exists in database")
+        if not settings.STORAGE_IMPL.obj_exist(kb.id, location):
+            raise FileNotFoundError("Object not found in storage for the given location")
+
+        root_folder = cls.get_root_folder(user_id)
+        pf_id = root_folder["id"]
+        cls.init_knowledgebase_docs(pf_id, user_id)
+        kb_root_folder = cls.get_kb_folder(user_id)
+        kb_folder = cls.new_a_file_from_kb(kb.tenant_id, kb.name, kb_root_folder["id"])
+
+        blob = settings.STORAGE_IMPL.get(kb.id, location)
+        if blob is None:
+            raise RuntimeError("Failed to read stored object body")
+
+        filename = name
+        filetype = filename_type(filename)
+        if filetype == FileType.OTHER.value:
+            raise RuntimeError("This type of file has not been supported yet!")
+
+        if filetype == FileType.PDF.value:
+            blob = read_potential_broken_pdf(blob)
+            settings.STORAGE_IMPL.put(kb.id, location, blob)
+
+        img = thumbnail_img(filename, blob)
+        thumbnail_location = ""
+        if img is not None:
+            thumbnail_location = f"thumbnail_{doc_id}.png"
+            settings.STORAGE_IMPL.put(kb.id, thumbnail_location, img)
+
+        doc = {
+            "id": doc_id,
+            "kb_id": kb.id,
+            "parser_id": cls.get_parser(filetype, filename, kb.parser_id),
+            "pipeline_id": kb.pipeline_id,
+            "parser_config": kb.parser_config,
+            "created_by": user_id,
+            "type": filetype,
+            "name": filename,
+            "source_type": src,
+            "suffix": Path(filename).suffix.lstrip("."),
+            "location": location,
+            "size": len(blob),
+            "thumbnail": thumbnail_location,
+            "content_hash": xxhash.xxh128(blob).hexdigest(),
+            "tags": tags or [],
+            "ext_json": ext_json or "",
+        }
+        DocumentService.insert(doc)
+        FileService.add_file_from_kb(doc, kb_folder["id"], kb.tenant_id)
+
+        e, saved_doc = DocumentService.get_by_id(doc["id"])
+        if e:
+            return saved_doc.to_dict()
+        return doc
+
+    @classmethod
+    @DB.connection_context()
     def list_all_files_by_parent_id(cls, parent_id):
         try:
             files = cls.model.select().where((cls.model.parent_id == parent_id) & (cls.model.id != parent_id))
