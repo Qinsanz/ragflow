@@ -21,6 +21,17 @@ services:
     networks:
       - ragflow
     restart: unless-stopped
+    # 兜底容器线程上限。podman 默认 pids_limit=2048，本容器内同时跑了
+    # nginx + ragflow_server + task_executor + admin_server + sync_data_source
+    # + Java sidecar，空闲就到 1100+，叠加解析 fan-out 容易撞墙触发
+    # "can't start new thread"。代码层已经修了 figure_parser 的 fan-out
+    # 反模式 + 缩了 THREAD_POOL_MAX_WORKERS，这里再加一档作为安全网。
+    pids_limit: 16384
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
     dns_opt:
       - "timeout:2"
       - "attempts:5"

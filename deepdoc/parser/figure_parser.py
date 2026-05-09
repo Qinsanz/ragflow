@@ -177,17 +177,20 @@ def vision_figure_parser_docx_wrapper_naive(chunks, idx_lst, callback=None, **kw
                     except Exception:
                         pass
 
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = [
-                executor.submit(worker, idx, chunks[idx])
-                for idx in idx_lst
-            ]
+        # 复用模块级 shared_executor。原写法每次调用都新建 10-worker 池，
+        # 在并发解析时会把 N×10 个新线程同时塞进 cgroup pids，撞 pids.max
+        # 触发 "can't start new thread"。共享池不能 with（会被关闭）。
+        futures = [
+            shared_executor.submit(worker, idx, chunks[idx])
+            for idx in idx_lst
+        ]
 
-            for future in as_completed(futures):
-                idx, description = future.result()
-                chunks[idx]['text'] += description
-    
-shared_executor = ThreadPoolExecutor(max_workers=10)    
+        for future in as_completed(futures):
+            idx, description = future.result()
+            chunks[idx]['text'] += description
+
+
+shared_executor = ThreadPoolExecutor(max_workers=10)
 
 class VisionFigureParser:
     def __init__(self, vision_model, figures_data, *args, **kwargs):
