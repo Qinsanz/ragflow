@@ -69,6 +69,13 @@ export const useTestRetrieval = () => {
   }, []);
 
   const queryParams = useMemo(() => {
+    // 剔空 tags / customer_tags 空数组,避免触发后端 NOT EXISTS 语义。
+    // 后端 chunk_app.retrieval_test: tags=[] 被 L468 转 None;
+    // customer_tags=[] **没有剔空**(用户编辑面板需要 [] = "未打标"语义),
+    // 检索测试场景下 [] 进 body 会变成"只搜未打客户标签的 chunk",违反用户预期。
+    // 这里把空数组覆盖成 undefined, JSON.stringify 会自动跳过该 key, 不进 body。
+    const tagsArr = (values as any)?.tags;
+    const ctagsArr = (values as any)?.customer_tags;
     return {
       ...values,
       kb_id: values?.kb_id || knowledgeBaseId,
@@ -76,6 +83,9 @@ export const useTestRetrieval = () => {
       size: pageSize,
       doc_ids: filterValue.doc_ids,
       highlight: true,
+      tags: Array.isArray(tagsArr) && tagsArr.length ? tagsArr : undefined,
+      customer_tags:
+        Array.isArray(ctagsArr) && ctagsArr.length ? ctagsArr : undefined,
     };
   }, [filterValue, knowledgeBaseId, page, pageSize, values]);
 
@@ -430,17 +440,27 @@ export const useFetchTagListByKnowledgeIds = () => {
   return { list: data, loading, setKnowledgeIds };
 };
 
-export const useFetchTagList = (knowledgeId?: string) => {
+/**
+ * 拉某个 KB 的标签聚合列表，给 TagSelector 当下拉数据源。
+ * @param knowledgeId 不传则使用 URL 上的 knowledgeBaseId
+ * @param field 'tag_kwd'(默认业务标签) | 'customer_tag_kwd'(客户标签)。
+ *              客户标签场景必须显式传 customer_tag_kwd，否则下拉会错误展示业务标签。
+ */
+export const useFetchTagList = (
+  knowledgeId?: string,
+  field: 'tag_kwd' | 'customer_tag_kwd' = 'tag_kwd',
+) => {
   const defaultKnowledgeBaseId = useKnowledgeBaseId();
   const effectiveKnowledgeId = knowledgeId || defaultKnowledgeBaseId;
 
   const { data, isFetching: loading } = useQuery<Array<[string, number]>>({
-    queryKey: ['fetchTagList', effectiveKnowledgeId],
+    // queryKey 必须含 field，否则同一 KB 切换 field 时会命中旧缓存，下拉不刷新
+    queryKey: ['fetchTagList', effectiveKnowledgeId, field],
     initialData: [],
     gcTime: 0, // https://tanstack.com/query/latest/docs/framework/react/guides/caching?from=reactQueryV3
     enabled: !!effectiveKnowledgeId,
     queryFn: async () => {
-      const { data } = await listTag(effectiveKnowledgeId);
+      const { data } = await listTag(effectiveKnowledgeId, field);
       const list = data?.data || [];
       return list;
     },

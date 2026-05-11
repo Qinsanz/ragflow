@@ -30,9 +30,9 @@ import { UseRowSelectionType } from '@/hooks/logic-hooks/use-row-selection';
 import { useFetchDocumentList } from '@/hooks/use-document-request';
 import { useKnowledgeBaseId } from '@/hooks/use-knowledge-request';
 import { getExtension } from '@/utils/document-util';
-import { t } from 'i18next';
 import { pick } from 'lodash';
 import { useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
 import { ShowManageMetadataModalProps } from '../components/metedata/interface';
 import ProcessLogModal from '../process-log-modal';
 import { EditExtModal } from './edit-ext-modal/index.tsx';
@@ -68,6 +68,7 @@ export function DatasetTable({
     React.useState<VisibilityState>({});
 
   const knowledgeId = useKnowledgeBaseId();
+  const { t } = useTranslation();
 
   const {
     changeParserLoading,
@@ -96,6 +97,16 @@ export function DatasetTable({
     editTagsLoading,
   } = useEditDocumentTags();
 
+  // 客户标签：与 useEditDocumentTags 同 hook 不同 field 实例
+  const {
+    editTagsVisible: editCustomerTagsVisible,
+    initialTags: initialCustomerTags,
+    hideEditTagsModal: hideEditCustomerTagsModal,
+    onTagsUpdateOk: onCustomerTagsUpdateOk,
+    showEditTagsModal: showEditCustomerTagsModal,
+    editTagsLoading: editCustomerTagsLoading,
+  } = useEditDocumentTags('customer_tags');
+
   const {
     editExtVisible,
     initialExt,
@@ -120,6 +131,7 @@ export function DatasetTable({
     showManageMetadataModal,
     showLog,
     showEditTagsModal,
+    showEditCustomerTagsModal,
     showEditExtModal,
   });
 
@@ -245,6 +257,19 @@ export function DatasetTable({
           hideModal={hideEditTagsModal}
           initialValue={initialTags}
           knowledgeId={knowledgeId}
+        />
+      )}
+
+      {editCustomerTagsVisible && (
+        <EditTagsModal
+          visible={editCustomerTagsVisible}
+          onOk={onCustomerTagsUpdateOk}
+          loading={editCustomerTagsLoading}
+          hideModal={hideEditCustomerTagsModal}
+          initialValue={initialCustomerTags}
+          knowledgeId={knowledgeId}
+          title={t('document.editCustomerTags', '编辑客户标签')}
+          tagField="customer_tag_kwd"
         />
       )}
 

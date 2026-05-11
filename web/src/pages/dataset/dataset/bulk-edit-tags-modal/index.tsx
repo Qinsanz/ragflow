@@ -21,6 +21,11 @@ type BulkEditTagsModalProps = IModalProps<{
 }> & {
   loading: boolean;
   knowledgeId: string;
+  /** 模态框标题前缀（如「批量编辑客户标签」），不传则用默认 i18n key */
+  titlePrefix?: string;
+  /** 下拉数据源字段；默认 tag_kwd（业务标签）。批量编辑客户标签必须传
+   *  'customer_tag_kwd'，否则下拉错把业务标签当客户标签 */
+  tagField?: 'tag_kwd' | 'customer_tag_kwd';
 };
 
 type OperationMode = 'set' | 'add' | 'remove';
@@ -31,10 +36,14 @@ export function BulkEditTagsModal({
   loading,
   visible,
   knowledgeId,
+  titlePrefix,
+  tagField = 'tag_kwd',
 }: BulkEditTagsModalProps) {
   const { t } = useTranslation();
-  const { list: availableTags, loading: tagsLoading } =
-    useFetchTagList(knowledgeId);
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList(
+    knowledgeId,
+    tagField,
+  );
   const [mode, setMode] = useState<OperationMode>('set');
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
@@ -56,6 +65,12 @@ export function BulkEditTagsModal({
   };
 
   const getModalTitle = () => {
+    if (titlePrefix) {
+      // 自定义前缀（如"批量编辑客户标签"），按操作模式追加后缀
+      if (mode === 'set') return `${titlePrefix} - ${t('common.set', 'Set')}`;
+      if (mode === 'add') return `${titlePrefix} - ${t('common.add', 'Add')}`;
+      return `${titlePrefix} - ${t('common.remove', 'Remove')}`;
+    }
     if (mode === 'set') {
       return t('fileManager.bulkSetTags', 'Set Tags');
     } else if (mode === 'add') {

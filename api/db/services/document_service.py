@@ -75,6 +75,7 @@ class DocumentService(CommonService):
             cls.model.update_time,
             cls.model.update_date,
             cls.model.tags,
+            cls.model.customer_tags,
             cls.model.ext_json,
         ]
 
@@ -130,7 +131,7 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False, ids=None):
+    def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, customer_tags_filter=None, has_empty_customer_tags=False, has_non_empty_customer_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False, ids=None):
         fields = cls.get_cls_model_fields()
         if keywords:
             docs = (
@@ -236,6 +237,26 @@ class DocumentService(CommonService):
                 if has_empty_tags and len(user_tags) == 0:
                     filtered_docs.append(doc)
                 elif has_non_empty_tags and len(user_tags) > 0:
+                    filtered_docs.append(doc)
+            docs_list = filtered_docs
+
+        # Filter by customer_tags if needed（与 tags 平行；客户标签纯用户编辑，
+        # 不做 dir_/fileId_/auth_ 系统前缀过滤）
+        if customer_tags_filter and len(customer_tags_filter) > 0:
+            filtered_docs = []
+            for doc in docs_list:
+                doc_ctags = doc.get('customer_tags', []) or []
+                if any(tag in doc_ctags for tag in customer_tags_filter):
+                    filtered_docs.append(doc)
+            docs_list = filtered_docs
+
+        if has_empty_customer_tags or has_non_empty_customer_tags:
+            filtered_docs = []
+            for doc in docs_list:
+                doc_ctags = doc.get('customer_tags', []) or []
+                if has_empty_customer_tags and len(doc_ctags) == 0:
+                    filtered_docs.append(doc)
+                elif has_non_empty_customer_tags and len(doc_ctags) > 0:
                     filtered_docs.append(doc)
             docs_list = filtered_docs
 

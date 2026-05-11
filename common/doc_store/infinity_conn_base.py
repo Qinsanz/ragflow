@@ -175,9 +175,9 @@ class InfinityConnectionBase(DocStoreConnection):
         for k, v in condition.items():
             if not isinstance(k, str):
                 continue
-            # Handle tag_kwd with empty list specially - filter for documents with no tags
-            if k == "tag_kwd" and isinstance(v, list) and len(v) == 0:
-                # Filter for documents where tag_kwd is empty or doesn't exist
+            # Handle tag_kwd / customer_tag_kwd with empty list specially -
+            # filter for documents with no tags (NULL / '' / '[]')
+            if k in ("tag_kwd", "customer_tag_kwd") and isinstance(v, list) and len(v) == 0:
                 cond.append(f"({k} IS NULL OR {k} = '' OR {k} = '[]')")
                 continue
             # ext_tks: free-form text field, want substring/contains semantics on a single string

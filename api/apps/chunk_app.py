@@ -467,6 +467,22 @@ async def retrieval_test():
     # Empty list means "no filter", not "filter for docs without tags"
     if isinstance(tags, list) and len(tags) == 0:
         tags = None
+
+    # 客户标签 customer_tags（与 tags 同结构，IN 过滤）
+    # 注意：与 tags 不同，customer_tags 显式传 [] 表示"过滤未打客户标签的 chunk"
+    # （NOT EXISTS 语义），不是"无过滤"
+    customer_tags = req.get("customer_tags", None)
+    if customer_tags is None:
+        meta_filter = req.get("meta_data_filter", {})
+        if meta_filter and isinstance(meta_filter, dict):
+            customer_tags = meta_filter.get("customer_tag_kwd", None)
+    if customer_tags is not None and isinstance(customer_tags, str):
+        try:
+            customer_tags = json.loads(customer_tags)
+        except Exception as e:
+            logging.error(f"Failed to parse customer_tags: {e}")
+            customer_tags = None
+
     user_id = current_user.id
 
     async def _retrieval():
@@ -550,6 +566,7 @@ async def retrieval_test():
                         rerank_mdl=rerank_mdl,
                         rank_feature=labels,
                         tag_kwd=tags,
+                        customer_tag_kwd=customer_tags,
                     )
 
         if use_kg:

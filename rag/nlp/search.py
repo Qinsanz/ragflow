@@ -72,14 +72,11 @@ class Dealer:
                     "removed_kwd"]:
             if key in req and req[key] is not None and req[key]:
                 condition[key] = req[key]
-        # Handle tag_kwd separately to support empty list for "no tags" filtering
-        if "tag_kwd" in req and req["tag_kwd"] is not None:
-            if isinstance(req["tag_kwd"], list):
-                # Empty list means filter for documents with no tags
-                # Non-empty list means filter for documents with specific tags
-                condition["tag_kwd"] = req["tag_kwd"]
-            else:
-                condition["tag_kwd"] = req["tag_kwd"]
+        # Handle tag_kwd / customer_tag_kwd separately to support empty list for "no tags" filtering
+        # Empty list = filter for documents with no tags; Non-empty = IN filter
+        for tag_field in ("tag_kwd", "customer_tag_kwd"):
+            if tag_field in req and req[tag_field] is not None:
+                condition[tag_field] = req[tag_field]
         # ext_kw → ext_tks 子串包含过滤（free-form 扩展文本/JSON）
         # ES 走 match_phrase，Infinity 走 LIKE / filter_fulltext，由后端 search 层特判
         if "ext_kw" in req and req["ext_kw"]:
@@ -110,7 +107,8 @@ class Dealer:
                       ["docnm_kwd", "content_ltks", "kb_id", "img_id", "title_tks", "important_kwd", "position_int",
                        "doc_id", "page_num_int", "top_int", "create_timestamp_flt", "knowledge_graph_kwd",
                        "question_kwd", "question_tks", "doc_type_kwd",
-                       "available_int", "content_with_weight", "mom_id", PAGERANK_FLD, TAG_FLD, "tag_kwd"])
+                       "available_int", "content_with_weight", "mom_id", PAGERANK_FLD, TAG_FLD, "tag_kwd",
+                       "customer_tag_kwd"])
         kwds = set([])
 
         qst = req.get("question", "")
@@ -403,6 +401,7 @@ class Dealer:
             highlight=False,
             rank_feature: dict | None = {PAGERANK_FLD: 10},
             tag_kwd=None,
+            customer_tag_kwd=None,
     ):
         ranks = {"total": 0, "chunks": [], "doc_aggs": {}}
         if not question:
@@ -422,6 +421,7 @@ class Dealer:
             "similarity": similarity_threshold,
             "available_int": 1,
             "tag_kwd": tag_kwd,
+            "customer_tag_kwd": customer_tag_kwd,
         }
 
         if isinstance(tenant_ids, str):
@@ -512,6 +512,7 @@ class Dealer:
                 "kb_id": chunk["kb_id"],
                 "important_kwd": chunk.get("important_kwd", []),
                 "tag_kwd": chunk.get("tag_kwd", []),
+                "customer_tag_kwd": chunk.get("customer_tag_kwd", []),
                 "image_id": chunk.get("img_id", ""),
                 "similarity": float(sim_np[i]),
                 "vector_similarity": float(vsim[i]),
@@ -596,11 +597,20 @@ class Dealer:
                 break
         return res
 
-    def all_tags(self, tenant_id: str, kb_ids: list[str], S=1000):
+    # 允许聚合的"标签型字段"白名单。客户标签 customer_tag_kwd 与业务标签 tag_kwd
+    # 同形态（ARRAY<VARCHAR>），共用同一套聚合通道，仅切字段名。
+    # 未来加字段（如 reviewer_tag_kwd）只需在此 set 增项即可。
+    _TAG_AGGREGATABLE_FIELDS = {"tag_kwd", "customer_tag_kwd"}
+
+    def all_tags(self, tenant_id: str, kb_ids: list[str], S=1000, field: str = "tag_kwd"):
+        # field 校验放在最早一步，防止外部 caller 把任意字符串拼进 ES/Infinity 查询里；
+        # 不在白名单的字段直接降级到 tag_kwd，保证向后兼容。
+        if field not in self._TAG_AGGREGATABLE_FIELDS:
+            field = "tag_kwd"
         if not self.dataStore.index_exist(index_name(tenant_id), kb_ids[0]):
             return []
-        res = self.dataStore.search([], [], {}, [], OrderByExpr(), 0, 0, index_name(tenant_id), kb_ids, ["tag_kwd"])
-        return self.dataStore.get_aggregation(res, "tag_kwd")
+        res = self.dataStore.search([], [], {}, [], OrderByExpr(), 0, 0, index_name(tenant_id), kb_ids, [field])
+        return self.dataStore.get_aggregation(res, field)
 
     def all_tags_in_portion(self, tenant_id: str, kb_ids: list[str], S=1000):
         res = self.dataStore.search([], [], {}, [], OrderByExpr(), 0, 0, index_name(tenant_id), kb_ids, ["tag_kwd"])

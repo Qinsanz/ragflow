@@ -9,6 +9,8 @@ import { useMemo } from 'react';
 export const EMPTY_METADATA_FIELD = 'empty_metadata';
 export const EMPTY_TAGS_FIELD = 'empty_tags';
 export const NON_EMPTY_TAGS_FIELD = 'non_empty_tags';
+export const EMPTY_CUSTOMER_TAGS_FIELD = 'empty_customer_tags';
+export const NON_EMPTY_CUSTOMER_TAGS_FIELD = 'non_empty_customer_tags';
 
 export function useSelectDatasetFilters() {
   const { t } = useTranslate('knowledgeDetails');
@@ -45,6 +47,19 @@ export function useSelectDatasetFilters() {
     return [];
   }, [filter.tags]);
 
+  // 客户标签：后端 documentFilter 接口暂未返回聚合（customer_tags），
+  // 这里只放「未打/已打」两个常量过滤项 + canSearch 输入框，让用户自由输入任意值。
+  const customerTags = useMemo(() => {
+    if (filter.customer_tags) {
+      return Object.keys(filter.customer_tags).map((x) => ({
+        id: x,
+        label: x,
+        count: (filter.customer_tags as Record<string, number>)[x],
+      }));
+    }
+    return [];
+  }, [filter.customer_tags]);
+
   const filters: FilterCollection[] = useMemo(() => {
     return [
       { field: 'type', label: t('fileType', 'File Type'), list: fileTypes },
@@ -67,18 +82,39 @@ export function useSelectDatasetFilters() {
         ],
         canSearch: true,
       },
+      {
+        field: 'customer_tags',
+        label: t('customerTags', '客户标签'),
+        list: [
+          {
+            id: EMPTY_CUSTOMER_TAGS_FIELD,
+            label: t('emptyCustomerTags', '无客户标签'),
+            count: filter.empty_customer_tags?.count ?? 0,
+          },
+          {
+            id: NON_EMPTY_CUSTOMER_TAGS_FIELD,
+            label: t('nonEmptyCustomerTags', '有客户标签'),
+            count: filter.non_empty_customer_tags?.count ?? 0,
+          },
+          ...customerTags,
+        ],
+        canSearch: true,
+      },
     ] as FilterCollection[];
   }, [
     fileStatus,
     fileTypes,
     tags,
+    customerTags,
     t,
     filter.empty_tags,
     filter.non_empty_tags,
+    filter.empty_customer_tags,
+    filter.non_empty_customer_tags,
   ]);
 
   const filterGroup = {
-    [t('systemAttribute')]: ['type', 'run', 'tags'],
+    [t('systemAttribute')]: ['type', 'run', 'tags', 'customer_tags'],
   };
   return { filters, onOpenChange, filterGroup };
 }

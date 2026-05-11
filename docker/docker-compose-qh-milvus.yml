@@ -2,7 +2,7 @@
 # services.minio 在同一 compose project 下重名。重名会被 compose 判定为
 # "同一 service 的配置变更"，把主 ragflow-minio 容器吃掉重建成
 # ragflow-milvus-minio，业务侧看起来就是主 MinIO 数据全丢。详见
-# docs/qh/milvus_dual_write.md "service 命名强约束" 一节。
+# docs/qh/2026-04-19-milvus-dual-write.md "service 命名强约束" 一节。
 services:
   milvus-qh:
     container_name: ragflow-milvus

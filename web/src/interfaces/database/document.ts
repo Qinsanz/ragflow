@@ -30,6 +30,7 @@ export interface IDocumentInfo {
   update_time: number;
   meta_fields?: Record<string, any>;
   tags?: string[];
+  customer_tags?: string[];
   ext_json?: string;
 }
 
@@ -79,4 +80,9 @@ export type IDocumentInfoFilter = {
   suffix: Record<string, number>;
   metadata: Record<string, Record<string, number>>;
   tags: Record<string, number>;
+  customer_tags?: Record<string, number>;
+  empty_tags?: { count: number };
+  non_empty_tags?: { count: number };
+  empty_customer_tags?: { count: number };
+  non_empty_customer_tags?: { count: number };
 };

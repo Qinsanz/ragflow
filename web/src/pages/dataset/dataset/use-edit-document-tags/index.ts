@@ -6,11 +6,19 @@ import kbService from '@/services/knowledge-service';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useState } from 'react';
 
+export type TagFieldName = 'tags' | 'customer_tags';
+
 export type UseEditDocumentTagsShowType = {
   showEditTagsModal: (record: IDocumentInfo) => void;
 };
 
-export function useEditDocumentTags() {
+/**
+ * 单文档编辑标签 hook。
+ * @param field 'tags'（默认，业务标签）| 'customer_tags'（客户标签）。
+ *              传 customer_tags 时：initialTags 取 record.customer_tags，
+ *              并在 API 请求 body 里加 field=customer_tags 让后端切换列。
+ */
+export function useEditDocumentTags(field: TagFieldName = 'tags') {
   const queryClient = useQueryClient();
   const [visible, setVisible] = useState(false);
   const [initialTags, setInitialTags] = useState<string[]>([]);
@@ -21,7 +29,7 @@ export function useEditDocumentTags() {
     data,
     isPending: loading,
   } = useMutation({
-    mutationKey: ['updateDocumentTags'],
+    mutationKey: ['updateDocumentTags', field],
     mutationFn: async ({
       doc_id,
       tags,
@@ -29,16 +37,28 @@ export function useEditDocumentTags() {
       doc_id: string;
       tags: string[];
     }) => {
-      const { data } = await kbService.document_update_tags({ doc_id, tags });
+      const payload: Record<string, any> = { doc_id, tags };
+      // 兼容老 caller：field === 'tags' 时不必显式传，避免影响向后兼容
+      if (field !== 'tags') {
+        payload.field = field;
+      }
+      const { data } = await kbService.document_update_tags(payload);
       return data.code;
     },
   });
 
-  const showEditTagsModal = useCallback((record: IDocumentInfo) => {
-    setInitialTags(record.tags || []);
-    setCurrentDocumentId(record.id);
-    setVisible(true);
-  }, []);
+  const showEditTagsModal = useCallback(
+    (record: IDocumentInfo) => {
+      const initial =
+        field === 'customer_tags'
+          ? record.customer_tags || []
+          : record.tags || [];
+      setInitialTags(initial);
+      setCurrentDocumentId(record.id);
+      setVisible(true);
+    },
+    [field],
+  );
 
   const hideEditTagsModal = useCallback(() => {
     setVisible(false);

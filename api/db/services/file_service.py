@@ -429,7 +429,7 @@ class FileService(CommonService):
 
     @classmethod
     @DB.connection_context()
-    def upload_document(self, kb, file_objs, user_id, src="local", parent_path: str | None = None, tags: list | None = None, ext_json: str | None = None):
+    def upload_document(self, kb, file_objs, user_id, src="local", parent_path: str | None = None, tags: list | None = None, customer_tags: list | None = None, ext_json: str | None = None):
         root_folder = self.get_root_folder(user_id)
         pf_id = root_folder["id"]
         self.init_knowledgebase_docs(pf_id, user_id)
@@ -497,6 +497,7 @@ class FileService(CommonService):
                     "thumbnail": thumbnail_location,
                     "content_hash": xxhash.xxh128(blob).hexdigest(),
                     "tags": tags or [],  # Save tags directly to Document model tags field
+                    "customer_tags": customer_tags or [],  # 客户标签（用户人工编辑，与 tags 平行）
                     "ext_json": ext_json or "",  # Free-form extension text/JSON (LONGTEXT)
                 }
                 DocumentService.insert(doc)

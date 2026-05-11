@@ -8,6 +8,9 @@ export interface ITestRetrievalRequestBody {
   highlight?: boolean;
   kb_id?: string[];
   tags?: string[];
+  // 客户标签过滤 — 后端 /chunk/retrieval_test 接受 customer_tags 入参,
+  // 与 tags 平行 AND 过滤,空数组语义为"未打标"。
+  customer_tags?: string[];
   meta_data_filter?: {
     logic?: string;
     method?: string;
@@ -39,4 +42,9 @@ export interface IFetchDocumentListRequestBody {
   tags?: string[];
   has_empty_tags?: boolean;
   has_non_empty_tags?: boolean;
+  // customer_tags 与 tags 字段平行：Python 端 list_paginated_docs_v2 接受
+  // customer_tags / has_empty_customer_tags / has_non_empty_customer_tags 同形态过滤
+  customer_tags?: string[];
+  has_empty_customer_tags?: boolean;
+  has_non_empty_customer_tags?: boolean;
 }

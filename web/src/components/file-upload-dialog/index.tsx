@@ -24,6 +24,7 @@ function buildUploadFormSchema(t: TFunction) {
   const FormSchema = z.object({
     parseOnCreation: z.boolean().optional(),
     tags: z.array(z.string()).optional(),
+    customer_tags: z.array(z.string()).optional(),
     ext_json: z.string().optional(),
     // Update schema to allow files with path property to handle folder uploads
     fileList: z
@@ -56,6 +57,10 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
   const { t } = useTranslation();
   const FormSchema = buildUploadFormSchema(t);
   const { list: availableTags, loading: tagsLoading } = useFetchTagList();
+  // 客户标签下拉数据独立：不复用业务标签，否则用户在客户标签里看到的全是业务标签条目，
+  // 与"编辑客户标签"语义不符（与 EditTagsModal/BulkEditTagsModal 同款 tagField 设计）。
+  const { list: availableCustomerTags, loading: customerTagsLoading } =
+    useFetchTagList(undefined, 'customer_tag_kwd');
 
   type UploadFormSchemaType = z.infer<typeof FormSchema>;
   const form = useForm<UploadFormSchemaType>({
@@ -63,6 +68,7 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
     defaultValues: {
       parseOnCreation: false,
       tags: [],
+      customer_tags: [],
       ext_json: '',
       fileList: [],
     },
@@ -97,6 +103,23 @@ function UploadForm({ submit, showParseOnCreation }: UploadFormProps) {
               availableTags={availableTags}
               isLoading={tagsLoading}
               placeholder={t('fileManager.selectTags', 'Select tags...')}
+            />
+          )}
+        </RAGFlowFormItem>
+        <RAGFlowFormItem
+          name="customer_tags"
+          label={t('fileManager.customerTags', '客户标签')}
+        >
+          {(field) => (
+            <TagSelector
+              value={field.value}
+              onChange={field.onChange}
+              availableTags={availableCustomerTags}
+              isLoading={customerTagsLoading}
+              placeholder={t(
+                'fileManager.selectCustomerTags',
+                '选择或新建客户标签...',
+              )}
             />
           )}
         </RAGFlowFormItem>

@@ -152,30 +152,35 @@ def sync_chunks_to_milvus(
     except Exception as ie:
         _log(f"[INDEX] ensure_scalar_indexes failed (non-fatal): {ie}", "WARNING")
 
-    # ── ext_json 字段补齐（Milvus 2.5+ add_collection_field，幂等） ─────
-    # 老 collection 升级前没有 ext_json 字段。在 sync 入口统一把字段加上，
-    # 这样 /api/v1/milvus/sync 一跑就能让历史数据也带上 ext_json，
-    # 用户不用执行 SQL 也不用 drop & recreate。
+    # ── 可选字段补齐（Milvus 2.5+ add_collection_field，幂等） ──────────
+    # 老 collection 升级前可能缺：
+    #   - ext_json          （首次扩字段引入）
+    #   - customer_tag_kwd  （客户标签上线时新增）
+    # 在 sync 入口统一把所有可选字段加上，/api/v1/milvus/sync 一跑就能让历史数据
+    # 也带上这些字段，用户不用执行 SQL 也不用 drop & recreate。
     # 老版本 Milvus（<2.5）不支持 AddCollectionField → status=unsupported，
     # 进程内"放弃缓存"会让后续不再重试，不刷日志。
     try:
-        ext_field_status = settings.milvusConn.ensure_ext_field(tenant_id) or {}
-        for col, status in ext_field_status.items():
-            if status == "added":
-                _log(f"[EXT-FIELD] {col}: added ext_json VARCHAR(65535)")
-            elif status == "unsupported":
-                # INFO 级别，一次性提示；后续 sync 会被进程缓存挡住不再走到这里
-                _log(
-                    f"[EXT-FIELD] {col}: Milvus server <2.5 (no AddCollectionField). "
-                    f"ext_json 仅在 ES/MySQL 完整保存；要让 Milvus 副本也带 ext_json，"
-                    f"drop & resync 此 collection 即可。"
-                )
-            elif status == "failed":
-                _log(f"[EXT-FIELD] {col}: ensure_ext_field unexpected failure", "WARNING")
-            else:
-                _log(f"[EXT-FIELD] {col}: ext_json already present", "INFO")
+        opt_field_status = settings.milvusConn.ensure_optional_fields(tenant_id) or {}
+        for col, per_field in opt_field_status.items():
+            for field, status in per_field.items():
+                # log 前缀按字段区分，便于 grep `[OPT-FIELD ext_json]` /
+                # `[OPT-FIELD customer_tag_kwd]`
+                tag = f"OPT-FIELD {field}"
+                if status == "added":
+                    _log(f"[{tag}] {col}: added")
+                elif status == "unsupported":
+                    _log(
+                        f"[{tag}] {col}: Milvus server <2.5 (no AddCollectionField). "
+                        f"{field} 仅在 ES/MySQL 完整保存；要让 Milvus 副本也带，"
+                        f"drop & resync 此 collection 即可。"
+                    )
+                elif status == "failed":
+                    _log(f"[{tag}] {col}: ensure_optional_fields unexpected failure", "WARNING")
+                else:
+                    _log(f"[{tag}] {col}: already present", "INFO")
     except Exception as ee:
-        _log(f"[EXT-FIELD] ensure_ext_field failed (non-fatal): {ee}", "WARNING")
+        _log(f"[OPT-FIELD] ensure_optional_fields failed (non-fatal): {ee}", "WARNING")
 
     # ── 构建查询 ──────────────────────────────────────────────
     query_filters = []
@@ -186,7 +191,7 @@ def sync_chunks_to_milvus(
 
     es_query = {
         "query": {"bool": {"filter": query_filters}} if query_filters else {"match_all": {}},
-        "_source": ["kb_id", "doc_id", "tag_kwd", "ext_tks", "knowledge_graph_kwd",
+        "_source": ["kb_id", "doc_id", "tag_kwd", "customer_tag_kwd", "ext_tks", "knowledge_graph_kwd",
                     "content_with_weight", "q_*_vec"]
     }
 
@@ -238,6 +243,7 @@ def sync_chunks_to_milvus(
                     "kb_id": source.get("kb_id", ""),
                     "doc_id": source.get("doc_id", ""),
                     "tag_kwd": source.get("tag_kwd", []),
+                    "customer_tag_kwd": source.get("customer_tag_kwd", []) or [],
                     "ext_json": _ext,
                     # 仅用于分类统计，不落 Milvus
                     "_kg_kwd": source.get("knowledge_graph_kwd", ""),

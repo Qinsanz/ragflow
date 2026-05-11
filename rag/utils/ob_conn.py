@@ -64,6 +64,7 @@ column_definitions: list[Column] = [
     Column("question_kwd", ARRAY(String(1024)), nullable=True, comment="questions"),
     Column("question_tks", TEXT, nullable=True, comment="question tokens"),
     Column("tag_kwd", ARRAY(String(256)), nullable=True, comment="tags"),
+    Column("customer_tag_kwd", ARRAY(String(256)), nullable=True, comment="customer-edited tags"),
     Column("tag_feas", JSON, nullable=True,
            comment="tag features used for 'rank_feature', format: [tag -> relevance score]"),
     Column("available_int", Integer, nullable=False, index=True, server_default="1",

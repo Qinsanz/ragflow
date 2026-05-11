@@ -32,6 +32,11 @@ ATTEMPT_TIME = 2
 MAX_RESULT_WINDOW = 10000
 SEARCH_AFTER_BATCH_SIZE = 1000
 
+# 字段值为空数组 [] 时翻译为「字段不存在 / 未打标」语义（must_not exists）的字段集合。
+# 老索引 mapping 缺该字段时此过滤会命中全库，使用方需要保证 mapping 已落地
+# （customer_tag_kwd 由 task_executor 主路径强制写空数组兜底，让 dynamic template 落 mapping）
+EMPTY_LIST_AS_NOT_EXISTS = ("tag_kwd", "customer_tag_kwd")
+
 
 @singleton
 class ESConnection(ESConnectionBase):
@@ -149,10 +154,10 @@ class ESConnection(ESConnectionBase):
                     bool_query.filter.append(
                         Q("bool", must_not=Q("range", available_int={"lt": 1})))
                 continue
-            # Handle tag_kwd with empty list specially - filter for documents with no tags
-            if k == "tag_kwd" and isinstance(v, list) and len(v) == 0:
-                # Filter for documents where tag_kwd doesn't exist or is empty
-                bool_query.filter.append(Q("bool", must_not=Q("exists", field="tag_kwd")))
+            # Handle tag_kwd / customer_tag_kwd with empty list specially -
+            # filter for documents where the field doesn't exist (= no tags)
+            if k in EMPTY_LIST_AS_NOT_EXISTS and isinstance(v, list) and len(v) == 0:
+                bool_query.filter.append(Q("bool", must_not=Q("exists", field=k)))
                 continue
             # ext_tks: free-form text field, want substring/contains semantics, not term match
             if k == "ext_tks" and isinstance(v, str) and v:

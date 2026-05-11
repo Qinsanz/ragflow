@@ -61,9 +61,28 @@ MAX_EXT_JSON_BYTES = 1 << 20  # 1 MiB
 # 超过会让请求线程长时间占用且 Milvus 异步同步任务也会堆。
 MAX_BULK_DOC_IDS = 1000
 
+# tags / customer_tags 双字段共用接口的字段映射
+# field 入参（HTTP body）→ (Document 列名, chunk 索引字段名)
+_TAG_FIELD_MAP = {
+    "tags": ("tags", "tag_kwd"),
+    "customer_tags": ("customer_tags", "customer_tag_kwd"),
+}
 
-def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str) -> set[str]:
-    """Collect distinct document IDs that have at least one chunk with the given tag_kwd."""
+
+def _resolve_tag_field(field: str | None) -> tuple[str, str] | None:
+    """统一 field 解析：'tags' / 'customer_tags' → (column, chunk_field)；
+    None / 未知值返回 None 让调用方报 400。**调用方必须用 req.get('field', 'tags')
+    而非 req.get('field')**，保证旧 caller 不传 field 时按 tags 走，向后兼容。
+    """
+    if not field:
+        return None
+    return _TAG_FIELD_MAP.get(field)
+
+
+def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str,
+                                   chunk_field: str = "tag_kwd") -> set[str]:
+    """Collect distinct document IDs that have at least one chunk with the given tag value
+    on chunk_field (tag_kwd or customer_tag_kwd)."""
     idx_nm = search.index_name(tenant_id)
     if not settings.docStoreConn.index_exist(idx_nm, kb_id):
         return set()
@@ -74,7 +93,7 @@ def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str) -> set[
     batch = 2000
     offset = 0
     order_by = OrderByExpr()
-    cond = {"tag_kwd": [safe_tag]}
+    cond = {chunk_field: [safe_tag]}
     while True:
         res = settings.docStoreConn.search(
             ["doc_id"],
@@ -107,8 +126,9 @@ def _doc_ids_from_docstore_for_tag(tenant_id: str, kb_id: str, tag: str) -> set[
     return doc_ids
 
 
-def _collect_doc_ids_for_tags(tenant_id: str, kb_id: str, tags: list) -> set[str]:
-    """Union of documents matching any of the given tags (OR)."""
+def _collect_doc_ids_for_tags(tenant_id: str, kb_id: str, tags: list,
+                              chunk_field: str = "tag_kwd") -> set[str]:
+    """Union of documents matching any of the given tag values (OR) on chunk_field."""
     out: set[str] = set()
     seen: set[str] = set()
     for raw in tags:
@@ -118,7 +138,7 @@ def _collect_doc_ids_for_tags(tenant_id: str, kb_id: str, tags: list) -> set[str
         if not t or t in seen:
             continue
         seen.add(t)
-        out |= _doc_ids_from_docstore_for_tag(tenant_id, kb_id, t)
+        out |= _doc_ids_from_docstore_for_tag(tenant_id, kb_id, t, chunk_field=chunk_field)
     return out
 
 
@@ -153,6 +173,16 @@ async def upload():
     except Exception as e:
         logging.error(f"Failed to parse tags: {e}")
         tags = []
+
+    # Get customer_tags from form data (与 tags 同形态，用户人工编辑的客户标签)
+    customer_tags_str = form.get("customer_tags", "[]")
+    try:
+        customer_tags = json.loads(customer_tags_str)
+        if not isinstance(customer_tags, list) or not all(isinstance(t, str) for t in customer_tags):
+            customer_tags = []
+    except Exception as e:
+        logging.error(f"Failed to parse customer_tags: {e}")
+        customer_tags = []
 
     # Get ext_json from form data (free-form text/JSON string)
     ext_json = form.get("ext_json", "") or ""
@@ -189,7 +219,7 @@ async def upload():
     if not check_kb_team_permission(kb, current_user.id):
         return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
 
-    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id, tags=tags, ext_json=ext_json)
+    err, files = await thread_pool_exec(FileService.upload_document, kb, file_objs, current_user.id, tags=tags, customer_tags=customer_tags, ext_json=ext_json)
     if err:
         files = [f[0] for f in files] if files else []
         return get_json_result(data=files, message="\n".join(err), code=RetCode.SERVER_ERROR)
@@ -371,6 +401,9 @@ async def list_docs():
     tags = req.get("tags", [])
     has_empty_tags = req.get("has_empty_tags", False)
     has_non_empty_tags = req.get("has_non_empty_tags", False)
+    customer_tags = req.get("customer_tags", [])
+    has_empty_customer_tags = req.get("has_empty_customer_tags", False)
+    has_non_empty_customer_tags = req.get("has_non_empty_customer_tags", False)
 
     # ids 支持 list[str] 或 "id1,id2" 字符串,供 Java 侧按 doc id 批量拉取
     ids = req.get("ids", [])
@@ -460,6 +493,9 @@ async def list_docs():
             tags_filter=tags,
             has_empty_tags=has_empty_tags,
             has_non_empty_tags=has_non_empty_tags,
+            customer_tags_filter=customer_tags,
+            has_empty_customer_tags=has_empty_customer_tags,
+            has_non_empty_customer_tags=has_non_empty_customer_tags,
             ext_keyword=ext_keyword,
             has_empty_ext=has_empty_ext,
             has_non_empty_ext=has_non_empty_ext,
@@ -724,15 +760,24 @@ async def rm():
 @manager.route("/rm_by_tags", methods=["POST"])  # noqa: F821
 @login_required
 async def rm_by_tags():
-    """Delete documents whose chunks carry any of the given tag_kwd values. Optional dry_run for counts only."""
+    """Delete documents whose chunks carry any of the given tag values. Optional dry_run for counts only.
+    field='tags' (default, 业务标签) | 'customer_tags' (客户标签)。旧 caller 不传 field 时按 tags 走，向后兼容。
+    """
     req = await get_request_json()
     kb_id = req.get("kb_id")
     tags = req.get("tags")
+    field = req.get("field", "tags")
     dry_run = bool(req.get("dry_run", False))
     if not kb_id:
         return get_json_result(data=False, message='Lack of "KB ID"', code=RetCode.ARGUMENT_ERROR)
     if not isinstance(tags, list) or not tags:
         return get_json_result(data=False, message="tags must be a non-empty list.", code=RetCode.ARGUMENT_ERROR)
+    resolved = _resolve_tag_field(field)
+    if not resolved:
+        return get_json_result(data=False,
+                               message="field must be 'tags' or 'customer_tags'.",
+                               code=RetCode.ARGUMENT_ERROR)
+    _column, chunk_field = resolved
     if not KnowledgebaseService.accessible(kb_id, current_user.id):
         return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
     e, kb = KnowledgebaseService.get_by_id(kb_id)
@@ -740,7 +785,7 @@ async def rm_by_tags():
         return get_json_result(data=False, message="Dataset not found.", code=RetCode.ARGUMENT_ERROR)
 
     tenant_id = kb.tenant_id
-    raw_doc_ids = _collect_doc_ids_for_tags(tenant_id, kb_id, tags)
+    raw_doc_ids = _collect_doc_ids_for_tags(tenant_id, kb_id, tags, chunk_field=chunk_field)
     running_skipped = 0
     auth_skipped = 0
     to_delete: list[str] = []
@@ -1128,9 +1173,19 @@ async def set_meta():
 @login_required
 @validate_request("doc_id", "tags")
 async def update_tags():
+    """Update tags on a single document.
+    field='tags' (default, 业务标签) | 'customer_tags' (客户标签)。旧 caller 不传 field 时按 tags 走。
+    """
     req = await get_request_json()
     doc_id = req["doc_id"]
     tags = req["tags"]
+    field = req.get("field", "tags")
+    resolved = _resolve_tag_field(field)
+    if not resolved:
+        return get_json_result(data=False,
+                               message="field must be 'tags' or 'customer_tags'.",
+                               code=RetCode.ARGUMENT_ERROR)
+    column, chunk_field = resolved
     if not DocumentService.accessible(doc_id, current_user.id):
         return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
     if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
@@ -1140,8 +1195,8 @@ async def update_tags():
         if not e:
             return get_data_error_result(message="Document not found!")
 
-        # Update MySQL tags
-        DocumentService.update_by_id(doc_id, {"tags": tags})
+        # Update MySQL column (tags / customer_tags)
+        DocumentService.update_by_id(doc_id, {column: tags})
 
         # Get tenant_id from Knowledgebase table
         doc_info = Document.select(Document, Knowledgebase.tenant_id).join(
@@ -1156,7 +1211,7 @@ async def update_tags():
 
         # Get existing metadata first (outside try blocks for scope)
         existing_meta = DocMetadataService.get_document_metadata(doc_id)
-        old_tags = existing_meta.get("tags", [])
+        old_tags = existing_meta.get(column, [])
 
         # Update document metadata in ES/Infinity.
         #
@@ -1171,8 +1226,8 @@ async def update_tags():
             # Get tenant and kb information
             index_name = f"ragflow_doc_meta_{tenant_id}"
 
-            # Update tags
-            existing_meta["tags"] = tags
+            # Update tags / customer_tags slot in metadata
+            existing_meta[column] = tags
 
             # Save updated metadata
             # First, check if metadata index exists
@@ -1193,23 +1248,21 @@ async def update_tags():
         except Exception as meta_e:
             logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
-        # Update tag_kwd in document chunks
+        # Update chunk_field (tag_kwd / customer_tag_kwd) in document chunks
         es_updated = False
         try:
             index_name = search.index_name(tenant_id)
-            # Directly replace tag_kwd since tags is a complete list, not incremental
-            # Note: kb_id is added to condition automatically by update() method, but we add it explicitly for clarity
-            logging.info(f"Updating chunk tags for doc {doc_id}, index={index_name}, kb_id={kb_id}, tags={tags}")
+            logging.info(f"Updating chunk {chunk_field} for doc {doc_id}, index={index_name}, kb_id={kb_id}, tags={tags}")
             result = settings.docStoreConn.update(
                 {"doc_id": doc_id, "kb_id": kb_id},  # condition includes kb_id for safety
-                {"tag_kwd": tags},
+                {chunk_field: tags},
                 index_name,
                 kb_id
             )
-            logging.info(f"Update chunk tags result: {result}")
+            logging.info(f"Update chunk {chunk_field} result: {result}")
             es_updated = True
         except Exception as chunk_e:
-            logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
+            logging.error(f"Failed to update chunk {chunk_field} for doc {doc_id}: {chunk_e}")
 
         # ES 更新成功后回写 Milvus（best-effort，失败只 log，不影响 API 响应）
         if es_updated:
@@ -1225,20 +1278,29 @@ async def update_tags():
 @validate_request("doc_ids")
 async def bulk_update_tags():
     """
-    Bulk update tags for multiple documents.
+    Bulk update tags / customer_tags for multiple documents.
     Request JSON:
         {
             "doc_ids": ["doc_id_1", "doc_id_2", ...],
+            "field": "tags" | "customer_tags",       // optional, default "tags"
             "tags": ["tag1", "tag2", ...],  // tags to set (replace existing)
             "add_tags": ["tag3"],  // optional: tags to add
             "remove_tags": ["tag4"]  // optional: tags to remove
         }
+    旧 caller 不传 field 时按 tags 走，向后兼容。
     """
     req = await get_request_json()
     doc_ids = req["doc_ids"]
     tags = req.get("tags")
     add_tags = req.get("add_tags", [])
     remove_tags = req.get("remove_tags", [])
+    field = req.get("field", "tags")
+    resolved = _resolve_tag_field(field)
+    if not resolved:
+        return get_json_result(data=False,
+                               message="field must be 'tags' or 'customer_tags'.",
+                               code=RetCode.ARGUMENT_ERROR)
+    column, chunk_field = resolved
 
     # Check if tags is provided (set mode) or add/remove mode
     set_mode = tags is not None
@@ -1287,7 +1349,7 @@ async def bulk_update_tags():
             if not e:
                 continue  # Skip non-existent documents
 
-            current_tags = doc.tags or []
+            current_tags = getattr(doc, column, None) or []
 
             if set_mode:
                 # Replace all tags
@@ -1302,8 +1364,8 @@ async def bulk_update_tags():
                         if tag not in new_tags:
                             new_tags.append(tag)
 
-            # Update MySQL tags
-            DocumentService.update_by_id(doc_id, {"tags": new_tags})
+            # Update MySQL column (tags / customer_tags)
+            DocumentService.update_by_id(doc_id, {column: new_tags})
 
             # Get tenant_id and kb_id from Knowledgebase table
             doc_info = Document.select(Document, Knowledgebase.tenant_id, Knowledgebase.id.alias("kb_id")).join(
@@ -1318,7 +1380,7 @@ async def bulk_update_tags():
 
             # Get existing metadata first (outside try blocks for scope)
             existing_meta = DocMetadataService.get_document_metadata(doc_id)
-            old_tags = existing_meta.get("tags", [])
+            old_tags = existing_meta.get(column, [])
 
             # Update document metadata in ES/Infinity（修复同 update_tags：meta_fields
             # 必须是 dict 不能是字符串；insert 第三个参数会被覆盖到 kb_id 字段，
@@ -1327,8 +1389,8 @@ async def bulk_update_tags():
                 # Get tenant and kb information
                 index_name = f"ragflow_doc_meta_{tenant_id}"
 
-                # Update tags
-                existing_meta["tags"] = new_tags
+                # Update tags / customer_tags slot in metadata
+                existing_meta[column] = new_tags
 
                 # Save updated metadata
                 # First, check if metadata index exists
@@ -1349,20 +1411,19 @@ async def bulk_update_tags():
             except Exception as meta_e:
                 logging.error(f"Failed to update document metadata for doc {doc_id}: {meta_e}")
 
-            # Update tag_kwd in document chunks
+            # Update chunk_field (tag_kwd / customer_tag_kwd) in document chunks
             chunk_es_updated = False
             try:
                 index_name = search.index_name(tenant_id)
-                # Directly replace tag_kwd since new_tags is a complete list, not incremental
                 settings.docStoreConn.update(
                     {"doc_id": doc_id, "kb_id": kb_id},  # condition includes kb_id for safety
-                    {"tag_kwd": new_tags},
+                    {chunk_field: new_tags},
                     index_name,
                     kb_id
                 )
                 chunk_es_updated = True
             except Exception as chunk_e:
-                logging.error(f"Failed to update chunk tags for doc {doc_id}: {chunk_e}")
+                logging.error(f"Failed to update chunk {chunk_field} for doc {doc_id}: {chunk_e}")
 
             if chunk_es_updated:
                 milvus_sync_buckets[(tenant_id, kb_id)].append(doc_id)

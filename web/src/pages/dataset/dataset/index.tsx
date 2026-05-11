@@ -98,6 +98,10 @@ export default function Dataset() {
     hideBulkEditTagsModal,
     onTagsUpdateOk,
     bulkEditTagsLoading,
+    bulkEditCustomerTagsVisible,
+    hideBulkEditCustomerTagsModal,
+    onCustomerTagsUpdateOk,
+    bulkEditCustomerTagsLoading,
     bulkEditExtVisible,
     hideBulkEditExtModal,
     onExtUpdateOk,
@@ -312,6 +316,20 @@ export default function Dataset() {
             loading={bulkEditTagsLoading}
             hideModal={hideBulkEditTagsModal}
             knowledgeId={knowledgeBase?.id || ''}
+          />
+        )}
+        {bulkEditCustomerTagsVisible && (
+          <BulkEditTagsModal
+            visible={bulkEditCustomerTagsVisible}
+            onOk={onCustomerTagsUpdateOk}
+            loading={bulkEditCustomerTagsLoading}
+            hideModal={hideBulkEditCustomerTagsModal}
+            knowledgeId={knowledgeBase?.id || ''}
+            titlePrefix={t(
+              'knowledgeDetails.bulkEditCustomerTags',
+              '批量编辑客户标签',
+            )}
+            tagField="customer_tag_kwd"
           />
         )}
         {bulkEditExtVisible && (

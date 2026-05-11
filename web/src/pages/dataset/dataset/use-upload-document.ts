@@ -21,10 +21,16 @@ export const useHandleUploadDocument = () => {
       fileList,
       parseOnCreation,
       tags,
+      customer_tags,
       ext_json,
     }: UploadFormSchemaType) => {
       if (fileList.length > 0) {
-        const ret = await uploadDocument({ fileList, tags, ext_json });
+        const ret = await uploadDocument({
+          fileList,
+          tags,
+          customer_tags,
+          ext_json,
+        });
         if (typeof ret?.message !== 'string') {
           return;
         }

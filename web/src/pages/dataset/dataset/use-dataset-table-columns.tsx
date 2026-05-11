@@ -17,7 +17,10 @@ import { ArrowUpDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { MetadataType } from '../components/metedata/constant';
 import { ShowManageMetadataModalProps } from '../components/metedata/interface';
-import { DatasetActionCell } from './dataset-action-cell';
+import {
+  DatasetActionCell,
+  UseEditDocumentCustomerTagsShowType,
+} from './dataset-action-cell';
 import { ParseDropdownButton, ParsingStatusCell } from './parsing-status-cell';
 import { UseChangeDocumentParserShowType } from './use-change-document-parser';
 import { UseEditDocumentExtShowType } from './use-edit-document-ext';
@@ -27,6 +30,7 @@ import { UseRenameDocumentShowType } from './use-rename-document';
 type UseDatasetTableColumnsType = UseChangeDocumentParserShowType &
   UseRenameDocumentShowType &
   UseEditDocumentTagsShowType &
+  UseEditDocumentCustomerTagsShowType &
   UseEditDocumentExtShowType & {
     showLog: (record: IDocumentInfo) => void;
     showManageMetadataModal: (config: ShowManageMetadataModalProps) => void;
@@ -38,6 +42,7 @@ export function useDatasetTableColumns({
   showManageMetadataModal,
   showLog,
   showEditTagsModal,
+  showEditCustomerTagsModal,
   showEditExtModal,
 }: UseDatasetTableColumnsType) {
   const { t } = useTranslation('translation', {
@@ -263,6 +268,41 @@ export function useDatasetTableColumns({
       },
     },
     {
+      accessorKey: 'customer_tags',
+      header: t('customerTags', '客户标签'),
+      meta: { cellClassName: 'max-w-[15vw]' },
+      cell: ({ row }) => {
+        const tags = row.getValue('customer_tags') as string[] | undefined;
+        if (!tags || tags.length === 0) {
+          return <div className="text-text-secondary text-xs">-</div>;
+        }
+        return (
+          <div className="flex flex-wrap gap-1">
+            {tags.slice(0, 3).map((tag) => (
+              <Tooltip key={tag}>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs bg-bg-card text-text-secondary">
+                    {tag.length > 10 ? tag.slice(0, 10) + '...' : tag}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{tag}</TooltipContent>
+              </Tooltip>
+            ))}
+            {tags.length > 3 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs bg-bg-card text-text-secondary">
+                    +{tags.length - 3}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{tags.slice(3).join(', ')}</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        );
+      },
+    },
+    {
       accessorKey: 'ext_json',
       header: t('extJson', '扩展'),
       meta: { cellClassName: 'max-w-[15vw]' },
@@ -329,6 +369,7 @@ export function useDatasetTableColumns({
             record={record}
             showRenameModal={showRenameModal}
             showEditTagsModal={showEditTagsModal}
+            showEditCustomerTagsModal={showEditCustomerTagsModal}
             showEditExtModal={showEditExtModal}
           />
         );

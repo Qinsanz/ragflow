@@ -36,6 +36,8 @@ import {
 
 export const EMPTY_TAGS_FIELD = 'empty_tags';
 export const NON_EMPTY_TAGS_FIELD = 'non_empty_tags';
+export const EMPTY_CUSTOMER_TAGS_FIELD = 'empty_customer_tags';
+export const NON_EMPTY_CUSTOMER_TAGS_FIELD = 'non_empty_customer_tags';
 
 export const enum DocumentApiAction {
   UploadDocument = 'uploadDocument',
@@ -64,14 +66,25 @@ export const useUploadNextDocument = () => {
   } = useMutation<
     ResponseType<IDocumentInfo[]>,
     Error,
-    { fileList: File[]; tags?: string[]; ext_json?: string }
+    {
+      fileList: File[];
+      tags?: string[];
+      customer_tags?: string[];
+      ext_json?: string;
+    }
   >({
     mutationKey: [DocumentApiAction.UploadDocument],
-    mutationFn: async ({ fileList, tags, ext_json }) => {
+    mutationFn: async ({ fileList, tags, customer_tags, ext_json }) => {
       const formData = new FormData();
       formData.append('kb_id', id!);
       if (tags && tags.length > 0) {
         formData.append('tags', JSON.stringify(tags));
+      }
+      // customer_tags 与 tags 同形态：JSON-encoded list[str]，
+      // 后端 document_app.py upload 会解析；空数组不发送，
+      // 后端默认成 []，行为与 tags 完全镜像。
+      if (customer_tags && customer_tags.length > 0) {
+        formData.append('customer_tags', JSON.stringify(customer_tags));
       }
       if (ext_json && ext_json.length > 0) {
         formData.append('ext_json', ext_json);
@@ -136,6 +149,11 @@ export const useFetchDocumentList = () => {
       let tags = filterValue.tags ? [...(filterValue.tags as string[])] : [];
       let hasEmptyTagsFilter = false;
       let hasNonEmptyTagsFilter = false;
+      let customerTags = filterValue.customer_tags
+        ? [...(filterValue.customer_tags as string[])]
+        : [];
+      let hasEmptyCustomerTagsFilter = false;
+      let hasNonEmptyCustomerTagsFilter = false;
 
       // Process run status filter
       if (filterValue.run && Array.isArray(filterValue.run)) {
@@ -170,6 +188,24 @@ export const useFetchDocumentList = () => {
         }
       }
 
+      // Process customer_tags filter - 与 tags 同结构
+      if (customerTags && Array.isArray(customerTags)) {
+        const emptyIdx = customerTags.findIndex(
+          (t: string) => t === EMPTY_CUSTOMER_TAGS_FIELD,
+        );
+        const nonEmptyIdx = customerTags.findIndex(
+          (t: string) => t === NON_EMPTY_CUSTOMER_TAGS_FIELD,
+        );
+        if (emptyIdx > -1) {
+          hasEmptyCustomerTagsFilter = true;
+          customerTags.splice(emptyIdx, 1);
+        }
+        if (nonEmptyIdx > -1) {
+          hasNonEmptyCustomerTagsFilter = true;
+          customerTags.splice(nonEmptyIdx, 1);
+        }
+      }
+
       const ret = await listDocument(
         {
           kb_id: knowledgeId || id,
@@ -185,6 +221,9 @@ export const useFetchDocumentList = () => {
           tags: tags,
           has_empty_tags: hasEmptyTagsFilter,
           has_non_empty_tags: hasNonEmptyTagsFilter,
+          customer_tags: customerTags,
+          has_empty_customer_tags: hasEmptyCustomerTagsFilter,
+          has_non_empty_customer_tags: hasNonEmptyCustomerTagsFilter,
         },
       );
       if (ret.data.code === 0) {

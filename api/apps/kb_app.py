@@ -380,6 +380,11 @@ async def rm():
 @manager.route('/<kb_id>/tags', methods=['GET'])  # noqa: F821
 @login_required
 def list_tags(kb_id):
+    """List aggregated tags for a single KB.
+
+    Query params:
+        field (optional): 'tag_kwd' (default, 业务标签) | 'customer_tag_kwd' (客户标签)
+    """
     if not KnowledgebaseService.accessible(kb_id, current_user.id):
         return get_json_result(
             data=False,
@@ -387,16 +392,24 @@ def list_tags(kb_id):
             code=RetCode.AUTHENTICATION_ERROR
         )
 
+    # 老 caller 不传 field → tag_kwd，保持向后兼容；非法值由 retriever.all_tags 降级
+    field = request.args.get("field", "tag_kwd")
     tenants = UserTenantService.get_tenants_by_user_id(current_user.id)
     tags = []
     for tenant in tenants:
-        tags += settings.retriever.all_tags(tenant["tenant_id"], [kb_id])
+        tags += settings.retriever.all_tags(tenant["tenant_id"], [kb_id], field=field)
     return get_json_result(data=tags)
 
 
 @manager.route('/tags', methods=['GET'])  # noqa: F821
 @login_required
 def list_tags_from_kbs():
+    """List aggregated tags across multiple KBs.
+
+    Query params:
+        kb_ids: comma-separated kb id list
+        field (optional): 'tag_kwd' (default) | 'customer_tag_kwd'
+    """
     kb_ids = request.args.get("kb_ids", "").split(",")
     for kb_id in kb_ids:
         if not KnowledgebaseService.accessible(kb_id, current_user.id):
@@ -406,10 +419,11 @@ def list_tags_from_kbs():
                 code=RetCode.AUTHENTICATION_ERROR
             )
 
+    field = request.args.get("field", "tag_kwd")
     tenants = UserTenantService.get_tenants_by_user_id(current_user.id)
     tags = []
     for tenant in tenants:
-        tags += settings.retriever.all_tags(tenant["tenant_id"], kb_ids)
+        tags += settings.retriever.all_tags(tenant["tenant_id"], kb_ids, field=field)
     return get_json_result(data=tags)
 
 

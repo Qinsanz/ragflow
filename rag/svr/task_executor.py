@@ -298,31 +298,41 @@ async def build_chunks(task, progress_callback):
     if task["pagerank"]:
         doc[PAGERANK_FLD] = int(task["pagerank"])
 
-    # Read tags / ext_json from DocMetadata and set to chunk
+    # Read tags / customer_tags / ext_json from DocMetadata and set to chunk
     try:
         from api.db.services.doc_metadata_service import DocMetadataService
         meta = DocMetadataService.get_document_metadata(task["doc_id"])
         if meta and meta.get("tags"):
             doc["tag_kwd"] = meta["tags"]
+        # customer_tag_kwd 强制写入（即使空），让 ES dynamic template 把字段加进 mapping，
+        # 否则老索引上 must_not exists 过滤会命中全库
+        doc["customer_tag_kwd"] = (meta or {}).get("customer_tags") or []
         if meta and meta.get("ext_json"):
             # ext_json is a free-form text/JSON string; store under ext_tks (full-text analyzer)
             doc["ext_tks"] = meta["ext_json"]
     except Exception:
         logging.exception("Failed to read tags / ext_json from DocMetadata")
+        doc.setdefault("customer_tag_kwd", [])
 
     # Fallback: if metadata index has not been populated yet (tags / ext_json never edited
     # via the dedicated endpoints), still pull from MySQL Document row so the chunk gets
     # whatever was set at upload time.
     try:
-        if "ext_tks" not in doc:
-            from api.db.services.document_service import DocumentService as _DS
+        from api.db.services.document_service import DocumentService as _DS
+        _need_fallback = ("ext_tks" not in doc) or (not doc.get("customer_tag_kwd"))
+        if _need_fallback:
             ok, _doc = _DS.get_by_id(task["doc_id"])
             if ok:
-                _ext = getattr(_doc, "ext_json", "") or ""
-                if _ext:
-                    doc["ext_tks"] = _ext
+                if "ext_tks" not in doc:
+                    _ext = getattr(_doc, "ext_json", "") or ""
+                    if _ext:
+                        doc["ext_tks"] = _ext
+                if not doc.get("customer_tag_kwd"):
+                    _ct = getattr(_doc, "customer_tags", None) or []
+                    if _ct:
+                        doc["customer_tag_kwd"] = _ct
     except Exception:
-        logging.exception("Failed to read ext_json from MySQL Document row")
+        logging.exception("Failed to read ext_json / customer_tags from MySQL Document row")
 
     st = timer()
 
@@ -849,7 +859,11 @@ async def run_raptor_for_kb(row, kb_parser_config, chat_mdl, embd_mdl, vector_si
             "kb_id": [str(row["kb_id"])],
             "docnm_kwd": effective_doc_name,
             "title_tks": rag_tokenizer.tokenize(effective_doc_name),
-            "raptor_kwd": "raptor"
+            "raptor_kwd": "raptor",
+            # 注：raptor chunk 是跨多个原 chunk 的聚类摘要，原 chunk 的 tag_kwd 各异
+            # 无法 1:1 继承，RAGFlow 原设计就不写 tag_kwd；customer_tag_kwd 同理。
+            # 这里仅写空数组让 ES dynamic template 落 mapping（避免 must_not exists 漏判）。
+            "customer_tag_kwd": [],
         }
         if row["pagerank"]:
             doc[PAGERANK_FLD] = int(row["pagerank"])

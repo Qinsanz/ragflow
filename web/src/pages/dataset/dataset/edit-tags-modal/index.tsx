@@ -16,6 +16,10 @@ type EditTagsModalProps = IModalProps<string[]> & {
   loading: boolean;
   initialValue: string[];
   knowledgeId: string;
+  title?: string;
+  /** 下拉数据源字段；默认 tag_kwd（业务标签）。客户标签调用方必须传 'customer_tag_kwd'，
+   *  否则下拉里展示的是业务标签（与编辑客户标签语义不符） */
+  tagField?: 'tag_kwd' | 'customer_tag_kwd';
 };
 
 export function EditTagsModal({
@@ -25,10 +29,14 @@ export function EditTagsModal({
   visible,
   initialValue,
   knowledgeId,
+  title,
+  tagField = 'tag_kwd',
 }: EditTagsModalProps) {
   const { t } = useTranslation();
-  const { list: availableTags, loading: tagsLoading } =
-    useFetchTagList(knowledgeId);
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList(
+    knowledgeId,
+    tagField,
+  );
   const [tags, setTags] = useState<string[]>(initialValue);
 
   useEffect(() => {
@@ -43,7 +51,9 @@ export function EditTagsModal({
     <Dialog open={visible} onOpenChange={hideModal}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t('document.editTags', 'Edit Tags')}</DialogTitle>
+          <DialogTitle>
+            {title ?? t('document.editTags', 'Edit Tags')}
+          </DialogTitle>
         </DialogHeader>
         <div className="py-4">
           <TagSelector

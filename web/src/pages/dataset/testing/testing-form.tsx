@@ -10,6 +10,7 @@ import {
   MetadataFilter,
   MetadataFilterSchema,
 } from '@/components/metadata-filter';
+import { RAGFlowFormItem } from '@/components/ragflow-form';
 import {
   RerankFormFields,
   initialTopKValue,
@@ -22,6 +23,7 @@ import {
   similarityThresholdSchema,
   vectorSimilarityWeightSchema,
 } from '@/components/similarity-slider';
+import { TagSelector } from '@/components/tag-selector';
 import { ButtonLoading } from '@/components/ui/button';
 import {
   Form,
@@ -32,7 +34,11 @@ import {
 } from '@/components/ui/form';
 import { Textarea } from '@/components/ui/textarea';
 import { UseKnowledgeGraphFormField } from '@/components/use-knowledge-graph-item';
-import { useTestRetrieval } from '@/hooks/use-knowledge-request';
+import {
+  useFetchTagList,
+  useTestRetrieval,
+} from '@/hooks/use-knowledge-request';
+import { ITestRetrievalRequestBody } from '@/interfaces/request/knowledge';
 import { trim } from 'lodash';
 import { Send } from 'lucide-react';
 import { useEffect } from 'react';
@@ -62,6 +68,8 @@ export default function TestingForm({
     ...topKSchema,
     use_kg: z.boolean().optional(),
     kb_ids: z.array(z.string()).optional(),
+    tags: z.array(z.string()).optional(),
+    customer_tags: z.array(z.string()).optional(),
     ...MetadataFilterSchema,
   });
 
@@ -73,15 +81,29 @@ export default function TestingForm({
       ...initialTopKValue,
       use_kg: false,
       kb_ids: [knowledgeBaseId],
+      tags: [],
+      customer_tags: [],
     },
   });
+
+  // 业务标签下拉:tag_kwd 聚合数据(默认)
+  const { list: availableTags, loading: tagsLoading } = useFetchTagList(
+    knowledgeBaseId,
+    'tag_kwd',
+  );
+  // 客户标签下拉:独立 customer_tag_kwd 聚合数据,避免与业务标签串台
+  const { list: availableCustomerTags, loading: customerTagsLoading } =
+    useFetchTagList(knowledgeBaseId, 'customer_tag_kwd');
 
   const question = form.watch('question');
 
   const values = useWatch({ control: form.control });
 
   useEffect(() => {
-    setValues(values as Required<z.infer<typeof formSchema>>);
+    // 原代码用 as Required<...> 把 optional 强转必填,与 ITestRetrievalRequestBody
+    // (字段全是 optional) 类型冲突。改成 unknown 中转,行为不变 — setValues 内部
+    // 只读取已存在的字段。
+    setValues(values as unknown as ITestRetrievalRequestBody);
   }, [setValues, values]);
 
   function onSubmit() {
@@ -104,6 +126,34 @@ export default function TestingForm({
             <CrossLanguageFormField
               name={'cross_languages'}
             ></CrossLanguageFormField>
+            <RAGFlowFormItem name="tags" label={t('fileManager.tags')}>
+              {(field) => (
+                <TagSelector
+                  value={field.value}
+                  onChange={field.onChange}
+                  availableTags={availableTags}
+                  isLoading={tagsLoading}
+                  placeholder={t('fileManager.selectTags', 'Select tags...')}
+                />
+              )}
+            </RAGFlowFormItem>
+            <RAGFlowFormItem
+              name="customer_tags"
+              label={t('fileManager.customerTags', '客户标签')}
+            >
+              {(field) => (
+                <TagSelector
+                  value={field.value}
+                  onChange={field.onChange}
+                  availableTags={availableCustomerTags}
+                  isLoading={customerTagsLoading}
+                  placeholder={t(
+                    'fileManager.selectCustomerTags',
+                    '选择客户标签...',
+                  )}
+                />
+              )}
+            </RAGFlowFormItem>
             <MetadataFilter prefix=""></MetadataFilter>
           </FormContainer>
         </div>

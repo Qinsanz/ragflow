@@ -248,8 +248,15 @@ const methods = {
 
 const kbService = registerServer<keyof typeof methods>(methods, request);
 
-export const listTag = (knowledgeId: string) =>
-  request.get(api.listTag(knowledgeId));
+// field 透传到后端 list_tags：'tag_kwd'(默认业务标签) | 'customer_tag_kwd'(客户标签)。
+// 不传 field 时后端默认 tag_kwd，与老 caller 完全兼容。
+export const listTag = (
+  knowledgeId: string,
+  field?: 'tag_kwd' | 'customer_tag_kwd',
+) =>
+  request.get(api.listTag(knowledgeId), {
+    params: field ? { field } : undefined,
+  });
 
 export const removeTag = (knowledgeId: string, tags: string[]) =>
   post(api.removeTag(knowledgeId), { tags });

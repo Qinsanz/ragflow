@@ -50,6 +50,14 @@ export function useBulkOperateDataset({
     onTagsUpdateOk,
     bulkEditTagsLoading,
   } = useBulkEditTags();
+  // 批量编辑客户标签：与 useBulkEditTags 同 hook 不同 field 实例
+  const {
+    bulkEditTagsVisible: bulkEditCustomerTagsVisible,
+    showBulkEditTagsModal: showBulkEditCustomerTagsModal,
+    hideBulkEditTagsModal: hideBulkEditCustomerTagsModal,
+    onTagsUpdateOk: onCustomerTagsUpdateOk,
+    bulkEditTagsLoading: bulkEditCustomerTagsLoading,
+  } = useBulkEditTags('customer_tags');
   const {
     bulkEditExtVisible,
     showBulkEditExtModal,
@@ -164,6 +172,12 @@ export function useBulkOperateDataset({
       onClick: () => showBulkEditTagsModal(selectedRowKeys),
     },
     {
+      id: 'bulk-edit-customer-tags',
+      label: t('knowledgeDetails.bulkEditCustomerTags', '批量编辑客户标签'),
+      icon: <LucideTags />,
+      onClick: () => showBulkEditCustomerTagsModal(selectedRowKeys),
+    },
+    {
       id: 'bulk-edit-ext',
       label: t('knowledgeDetails.bulkEditExt', '批量设置扩展'),
       icon: <LucideBraces />,
@@ -198,6 +212,10 @@ export function useBulkOperateDataset({
     hideBulkEditTagsModal,
     onTagsUpdateOk,
     bulkEditTagsLoading,
+    bulkEditCustomerTagsVisible,
+    hideBulkEditCustomerTagsModal,
+    onCustomerTagsUpdateOk,
+    bulkEditCustomerTagsLoading,
     bulkEditExtVisible,
     hideBulkEditExtModal,
     onExtUpdateOk,

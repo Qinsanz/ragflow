@@ -11,12 +11,28 @@ import { IDocumentInfo } from '@/interfaces/database/document';
 import { formatFileSize } from '@/utils/common-util';
 import { formatDate } from '@/utils/date';
 import { downloadDocument } from '@/utils/file-util';
-import { Braces, Download, Eye, PenLine, Tag, Trash2 } from 'lucide-react';
+import {
+  Braces,
+  Download,
+  Eye,
+  PenLine,
+  Tag,
+  Tags,
+  Trash2,
+} from 'lucide-react';
 import { useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
 import { UseEditDocumentExtShowType } from './use-edit-document-ext';
 import { UseEditDocumentTagsShowType } from './use-edit-document-tags';
 import { UseRenameDocumentShowType } from './use-rename-document';
 import { isParserRunning } from './utils';
+
+// 单文档行内动作 - customer_tags 入口
+export type UseEditDocumentCustomerTagsShowType = {
+  showEditCustomerTagsModal: (
+    record: import('@/interfaces/database/document').IDocumentInfo,
+  ) => void;
+};
 
 const Fields = ['name', 'size', 'type', 'create_time', 'update_time'];
 
@@ -30,10 +46,13 @@ export function DatasetActionCell({
   record,
   showRenameModal,
   showEditTagsModal,
+  showEditCustomerTagsModal,
   showEditExtModal,
 }: { record: IDocumentInfo } & UseRenameDocumentShowType &
   UseEditDocumentTagsShowType &
+  UseEditDocumentCustomerTagsShowType &
   UseEditDocumentExtShowType) {
+  const { t } = useTranslation();
   const { id, run, type } = record;
   const isRunning = isParserRunning(run);
   const isVirtualDocument = type === DocumentType.Virtual;
@@ -59,6 +78,10 @@ export function DatasetActionCell({
     showEditTagsModal(record);
   }, [record, showEditTagsModal]);
 
+  const handleEditCustomerTags = useCallback(() => {
+    showEditCustomerTagsModal(record);
+  }, [record, showEditCustomerTagsModal]);
+
   const handleEditExt = useCallback(() => {
     showEditExtModal(record);
   }, [record, showEditExtModal]);
@@ -82,8 +105,18 @@ export function DatasetActionCell({
         variant="ghost"
         disabled={isRunning}
         onClick={handleEditTags}
+        title={t('document.editTags', '编辑标签')}
       >
         <Tag className="size-[1em]" />
+      </Button>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        disabled={isRunning}
+        onClick={handleEditCustomerTags}
+        title={t('document.editCustomerTags', '编辑客户标签')}
+      >
+        <Tags className="size-[1em]" />
       </Button>
       <Button
         size="icon-xs"
