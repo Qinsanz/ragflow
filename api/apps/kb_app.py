@@ -393,6 +393,88 @@ async def list_kbs():
         return server_error_response(e)
 
 
+@manager.route('/bulk_update_creator', methods=['post'])  # noqa: F821
+@login_required
+@validate_request("kb_ids")
+async def bulk_update_creator():
+    """批量更新 KB 的 create_by / create_by_name (display-only,不影响权限)。
+
+    Body:
+        kb_ids: 必填,list[str]
+        create_by: 可选,传 "" 或 null 表示清空;不传该 key 表示不动该字段
+        create_by_name: 可选,语义同上
+
+    权限: 仅 KB owner (created_by == current_user) 可改;其他用户调用会被拒。
+    返回: {"updated": N, "skipped_unauth": M, "skipped_not_found": K, "failed_ids": [...]}
+    """
+    req = await get_request_json()
+    kb_ids = req.get("kb_ids") or []
+    if not isinstance(kb_ids, list) or not kb_ids:
+        return get_data_error_result(message="kb_ids must be a non-empty list.")
+    if len(kb_ids) > MAX_ID_LIST_SIZE:
+        return get_data_error_result(
+            message=f"`kb_ids` size must be <= {MAX_ID_LIST_SIZE} (got {len(kb_ids)})"
+        )
+
+    # 字段级 "未传则不动" 语义:用 sentinel 区分 "未传" / "显式 null/空字符串清空"
+    _SENTINEL = object()
+    new_create_by = req.get("create_by", _SENTINEL)
+    new_create_by_name = req.get("create_by_name", _SENTINEL)
+    if new_create_by is _SENTINEL and new_create_by_name is _SENTINEL:
+        return get_data_error_result(
+            message="At least one of 'create_by' / 'create_by_name' must be provided."
+        )
+
+    # 归一化:null → ""(清空); 字符串去前后空格;非字符串报错
+    def _norm(v):
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v.strip()
+        return None  # 非法
+
+    if new_create_by is not _SENTINEL:
+        new_create_by = _norm(new_create_by)
+        if new_create_by is None:
+            return get_data_error_result(message="create_by must be string or null.")
+    if new_create_by_name is not _SENTINEL:
+        new_create_by_name = _norm(new_create_by_name)
+        if new_create_by_name is None:
+            return get_data_error_result(message="create_by_name must be string or null.")
+
+    updated, skipped_unauth, skipped_not_found, failed_ids = 0, 0, 0, []
+    for kb_id in kb_ids:
+        try:
+            ok, kb = KnowledgebaseService.get_by_id(kb_id)
+            if not ok:
+                skipped_not_found += 1
+                continue
+            # 权限: 跟 /update 一致, 仅 owner (created_by 字段) 可改
+            if not KnowledgebaseService.query(created_by=current_user.id, id=kb_id):
+                skipped_unauth += 1
+                continue
+
+            patch = {}
+            if new_create_by is not _SENTINEL:
+                patch["create_by"] = new_create_by
+            if new_create_by_name is not _SENTINEL:
+                patch["create_by_name"] = new_create_by_name
+            if not KnowledgebaseService.update_by_id(kb_id, patch):
+                failed_ids.append(kb_id)
+                continue
+            updated += 1
+        except Exception as e:
+            logging.error(f"[bulk_update_creator] kb={kb_id} failed: {e}", exc_info=True)
+            failed_ids.append(kb_id)
+
+    return get_json_result(data={
+        "updated": updated,
+        "skipped_unauth": skipped_unauth,
+        "skipped_not_found": skipped_not_found,
+        "failed_ids": failed_ids,
+    })
+
+
 @manager.route('/rm', methods=['post'])  # noqa: F821
 @login_required
 @validate_request("kb_id")
