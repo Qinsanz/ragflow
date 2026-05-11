@@ -12,6 +12,7 @@ import {
 import { ITestRetrievalRequestBody } from '@/interfaces/request/knowledge';
 import i18n from '@/locales/config';
 import kbService, {
+  bulkUpdateKbCreator,
   deleteKnowledgeGraph,
   getKnowledgeGraph,
   listDataset,
@@ -269,6 +270,40 @@ export const useUpdateKnowledge = (shouldFetchList = false) => {
   });
 
   return { data, loading, saveKnowledgeConfiguration: mutateAsync };
+};
+
+// 批量更新多个 KB 的 create_by / create_by_name (display-only,不影响权限)。
+// 字段未传 = 不动; 传 null/"" = 清空。返回 {updated, skipped_unauth, skipped_not_found, failed_ids}。
+export const useBulkUpdateKbCreator = () => {
+  const queryClient = useQueryClient();
+  const {
+    data,
+    isPending: loading,
+    mutateAsync,
+  } = useMutation({
+    mutationKey: ['bulkUpdateKbCreator'],
+    mutationFn: async (params: {
+      kb_ids: string[];
+      create_by?: string | null;
+      create_by_name?: string | null;
+    }) => {
+      const { data = {} } = await bulkUpdateKbCreator(params);
+      if (data.code === 0) {
+        const affected = data?.data?.updated ?? 0;
+        message.success(i18n.t('message.updated') + ` (${affected})`);
+        // 强制刷新 KB 列表 (含分页与不分页两个 query key)
+        queryClient.invalidateQueries({
+          queryKey: [KnowledgeApiAction.FetchKnowledgeListByPage],
+        });
+        queryClient.invalidateQueries({
+          queryKey: [KnowledgeApiAction.FetchKnowledgeList],
+        });
+      }
+      return data;
+    },
+  });
+
+  return { data, loading, bulkUpdateCreator: mutateAsync };
 };
 
 // 把 KB 的 parser_config 选定字段同步到所有未完成解析的 doc.parser_config。

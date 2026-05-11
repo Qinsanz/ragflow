@@ -61,6 +61,7 @@ export default {
   create_kb: `${api_host}/kb/create`,
   update_kb: `${api_host}/kb/update`,
   syncKbParserConfigToDocs: `${api_host}/kb/sync_parser_config_to_docs`,
+  bulkUpdateKbCreator: `${api_host}/kb/bulk_update_creator`,
   rm_kb: `${api_host}/kb/rm`,
   get_kb_detail: `${api_host}/kb/detail`,
   getKnowledgeGraph: (knowledgeId: string) =>

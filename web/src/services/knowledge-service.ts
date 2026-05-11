@@ -290,6 +290,17 @@ export const listDocument = (
 export const documentFilter = (kb_id: string) =>
   request.post(api.get_dataset_filter, { kb_id });
 
+// 批量更新多个 KB 的 create_by / create_by_name (display-only,不影响权限)。
+// 字段级 "未传则不动" 语义:不传该 key = 保持原值; 传 null/"" = 清空。
+export const bulkUpdateKbCreator = (params: {
+  kb_ids: string[];
+  create_by?: string | null;
+  create_by_name?: string | null;
+}) =>
+  request.post(api.bulkUpdateKbCreator, {
+    data: params,
+  });
+
 // Sync selected parser_config fields from KB to all not-yet-completed docs.
 // fields default to ['llm_id']; DONE docs are never touched on the backend.
 export const syncKbParserConfigToDocs = ({

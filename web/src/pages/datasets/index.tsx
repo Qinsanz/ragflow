@@ -8,10 +8,11 @@ import { RAGFlowPagination } from '@/components/ui/ragflow-pagination';
 import { useFetchNextKnowledgeListByPage } from '@/hooks/use-knowledge-request';
 import { useQueryClient } from '@tanstack/react-query';
 import { pick } from 'lodash';
-import { Plus } from 'lucide-react';
-import { useCallback, useEffect } from 'react';
+import { Plus, UserCog } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router';
+import { BulkEditCreatorDialog } from './bulk-edit-creator-dialog';
 import { DatasetCard } from './dataset-card';
 import { DatasetCreatingDialog } from './dataset-creating-dialog';
 import { useSaveKnowledge } from './hooks';
@@ -56,6 +57,11 @@ export default function Datasets() {
     },
     [setPagination],
   );
+
+  // 批量编辑创建人弹窗 (display-only 字段, 内部弹窗自带 KB 多选 + 输入,
+  // 调 /v1/kb/bulk_update_creator 后自动刷新列表)
+  const [bulkCreatorOpen, setBulkCreatorOpen] = useState(false);
+
   const [searchUrl, setSearchUrl] = useSearchParams();
   const isCreate = searchUrl.get('isCreate') === 'true';
   const queryClient = useQueryClient();
@@ -94,6 +100,13 @@ export default function Datasets() {
               className="px-8 mb-4"
               icon={'datasets'}
             >
+              <Button
+                variant="outline"
+                onClick={() => setBulkCreatorOpen(true)}
+              >
+                <UserCog className="h-4 w-4" />
+                {t('knowledgeList.bulkEditCreator', '批量编辑创建人')}
+              </Button>
               <Button onClick={showModal}>
                 <Plus className="h-4 w-4" />
                 {t('knowledgeList.createKnowledgeBase')}
@@ -147,6 +160,12 @@ export default function Datasets() {
             initialName={initialDatasetName}
             loading={datasetRenameLoading}
           ></RenameDialog>
+        )}
+        {bulkCreatorOpen && (
+          <BulkEditCreatorDialog
+            open={bulkCreatorOpen}
+            hideModal={() => setBulkCreatorOpen(false)}
+          />
         )}
       </section>
     </>
