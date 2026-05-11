@@ -323,13 +323,14 @@ class DocumentService(CommonService):
         if suffix:
             query = query.where(cls.model.suffix.in_(suffix))
 
-        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags, cls.model.ext_json)
+        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags, cls.model.customer_tags, cls.model.ext_json)
         total = rows.count()
 
         suffix_counter = {}
         run_status_counter = {}
         metadata_counter = {}
         tags_counter = {}
+        customer_tags_counter = {}
         empty_metadata_count = 0
 
         doc_ids = [row.id for row in rows]
@@ -350,6 +351,14 @@ class DocumentService(CommonService):
                 if not tag or not tag.strip():
                     continue
                 tags_counter[tag] = tags_counter.get(tag, 0) + 1
+
+            # Count customer_tags (与 tags 完全对称, 但客户标签是用户人工编辑,
+            # 不存在 dir_/fileId_/auth_ 系统前缀, 不做白名单过滤)
+            customer_tags = row.customer_tags or []
+            for ct in customer_tags:
+                if not ct or not ct.strip():
+                    continue
+                customer_tags_counter[ct] = customer_tags_counter.get(ct, 0) + 1
 
             meta_fields = metadata.get(row.id, {})
             if not meta_fields:
@@ -376,6 +385,8 @@ class DocumentService(CommonService):
         # Count empty tags and non-empty tags (exclude system tags)
         empty_tags_count = 0
         non_empty_tags_count = 0
+        empty_customer_tags_count = 0
+        non_empty_customer_tags_count = 0
         for row in rows:
             tags = row.tags or []
             # Filter out system tags for empty/non-empty count
@@ -388,6 +399,13 @@ class DocumentService(CommonService):
                 empty_tags_count += 1
             else:
                 non_empty_tags_count += 1
+
+            # customer_tags 无系统前缀, 直接按长度判断
+            ctags = [t for t in (row.customer_tags or []) if t and t.strip()]
+            if not ctags:
+                empty_customer_tags_count += 1
+            else:
+                non_empty_customer_tags_count += 1
 
         # Count empty / non-empty ext_json (free-form extension text)
         empty_ext_count = 0
@@ -406,6 +424,9 @@ class DocumentService(CommonService):
             "tags": tags_counter,
             "empty_tags": {"count": empty_tags_count},
             "non_empty_tags": {"count": non_empty_tags_count},
+            "customer_tags": customer_tags_counter,
+            "empty_customer_tags": {"count": empty_customer_tags_count},
+            "non_empty_customer_tags": {"count": non_empty_customer_tags_count},
             "empty_ext": {"count": empty_ext_count},
             "non_empty_ext": {"count": non_empty_ext_count},
         }, total

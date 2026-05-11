@@ -154,7 +154,10 @@ export default function TestingForm({
                 />
               )}
             </RAGFlowFormItem>
-            <MetadataFilter prefix=""></MetadataFilter>
+            {/* MetadataFilter 内部自带 tag_kwd TagSelector,与上面我加的「标签」
+                重复(截图 #16 双重 Tag 输入)。hideTagSelector=true 让它只保留
+                元数据/metadata 部分,标签 / 客户标签由 testing-form 上面那两个 RAGFlowFormItem 负责。 */}
+            <MetadataFilter prefix="" hideTagSelector></MetadataFilter>
           </FormContainer>
         </div>
 
