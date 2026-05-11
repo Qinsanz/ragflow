@@ -442,6 +442,9 @@ async def bulk_update_creator():
         if new_create_by_name is None:
             return get_data_error_result(message="create_by_name must be string or null.")
 
+    # admin (is_superuser=True) 跳过 owner 权限检查,能批量改任何 KB 的外部创建人字段。
+    # 普通用户仍走 owner 校验 (跟 /update 一致, 仅 KB.created_by == current_user.id 可改)。
+    is_super = bool(getattr(current_user, "is_superuser", False))
     updated, skipped_unauth, skipped_not_found, failed_ids = 0, 0, 0, []
     for kb_id in kb_ids:
         try:
@@ -449,8 +452,9 @@ async def bulk_update_creator():
             if not ok:
                 skipped_not_found += 1
                 continue
-            # 权限: 跟 /update 一致, 仅 owner (created_by 字段) 可改
-            if not KnowledgebaseService.query(created_by=current_user.id, id=kb_id):
+            if not is_super and not KnowledgebaseService.query(
+                created_by=current_user.id, id=kb_id
+            ):
                 skipped_unauth += 1
                 continue
 
