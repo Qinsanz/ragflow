@@ -869,14 +869,39 @@ async def run():
                                 logging.warning(f"Failed to delete document from Milvus: {e}", exc_info=True)
 
                 if str(req["run"]) == TaskStatus.RUNNING.value:
-                    if req.get("apply_kb"):
+                    # 重新解析时默认把整个 parser_config 拉齐 KB 最新配置
+                    # (LLM / chunk 参数 / graphrag / raptor / metadata 等全部同步),
+                    # 与 /kb/update 的 auto-sync 语义对齐:无论 doc 是不是 DONE,
+                    # 重跑都用 KB 当前配置。apply_kb 参数仍保留作为入参兼容老调用方,
+                    # 行为上无差异 — 任何调用都会自动拉齐。
+                    # **BREAKING vs upstream RAGFlow**: 老接口只在 apply_kb=true 才
+                    # 同步 3 个字段; 现在默认全字段同步, 调用方需要保留 doc-level 覆盖
+                    # 时显式传 skip_kb_apply=true。
+                    if req.get("skip_kb_apply"):
+                        kb_apply_skipped = True
+                    else:
+                        kb_apply_skipped = False
                         e, kb = KnowledgebaseService.get_by_id(doc.kb_id)
-                        if not e:
+                        if e and kb.parser_config:
+                            new_pc = dict(doc.parser_config or {})
+                            new_pc.update(kb.parser_config or {})
+                            if new_pc != doc.parser_config:
+                                DocumentService.update_parser_config(doc.id, new_pc)
+                                doc.parser_config = new_pc
+                        elif req.get("apply_kb"):
+                            # apply_kb=true 但找不到 KB,保留原 raise 行为
                             raise LookupError("Can't find this dataset!")
-                        doc.parser_config["llm_id"] = kb.parser_config.get("llm_id")
-                        doc.parser_config["enable_metadata"] = kb.parser_config.get("enable_metadata", False)
-                        doc.parser_config["metadata"] = kb.parser_config.get("metadata", {})
-                        DocumentService.update_parser_config(doc.id, doc.parser_config)
+                        else:
+                            # 找不到 KB(doc 残留 / KB 被删等边界): 不阻塞 RUNNING,
+                            # 但留 WARN 让运维感知, 不要静默
+                            logging.warning(
+                                f"[document run] kb={doc.kb_id} not found for doc={id}; "
+                                f"skip parser_config sync (run continues with doc snapshot)"
+                            )
+                    if kb_apply_skipped:
+                        logging.info(
+                            f"[document run] skip_kb_apply=true; doc={id} uses its own parser_config snapshot"
+                        )
                     doc_dict = doc.to_dict()
                     DocumentService.run(tenant_id, doc_dict, kb_table_num_map)
 

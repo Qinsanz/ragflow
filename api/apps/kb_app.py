@@ -13,6 +13,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 #
+import copy
 import json
 import logging
 import random
@@ -99,6 +100,12 @@ async def update():
         return get_data_error_result(
             message="Can't find this dataset!")
 
+    # 抓 update 前 parser_config 快照，update 后跟新值做 diff 自动 sync 到未完成 doc。
+    # 解决"改了 KB 的 LLM / chunk 参数但老 doc 仍用旧 snapshot"的体验问题。
+    # 用 deepcopy 防御性深拷贝：parser_config 含嵌套 dict (raptor / graphrag),
+    # 即使 update_dict 路径上意外原地修改 kb.parser_config 的子 dict, 这里的快照也不会被污染。
+    old_parser_config = copy.deepcopy(kb.parser_config or {})
+
     # 兼容部分更新：未传字段保持旧值，避免重命名时覆盖 tag_id 等信息
     if "parser_id" not in update_dict or update_dict.get("parser_id") is None:
         update_dict["parser_id"] = kb.parser_id
@@ -182,6 +189,28 @@ async def update():
         if not e:
             return get_data_error_result(
                 message="Database error (Knowledgebase rename)!")
+
+        # 自动同步 parser_config 变化字段到所有未完成 doc。
+        # 仅同步 diff（一级 key 维度）；已 DONE 的 doc 不动；同步失败只 log，不影响 /update 返回。
+        try:
+            new_parser_config = dict(kb.parser_config or {})
+            diff_keys = [
+                k for k in set(new_parser_config) | set(old_parser_config)
+                if new_parser_config.get(k) != old_parser_config.get(k)
+            ]
+            if diff_keys:
+                sync_result = DocumentService.sync_parser_config_fields_from_kb(
+                    kb_id=kb.id, fields=diff_keys, dry_run=False,
+                )
+                logging.info(
+                    f"[kb update auto-sync] kb={kb.id} fields={diff_keys} "
+                    f"affected={sync_result.get('affected')} "
+                    f"candidate={sync_result.get('candidate')} "
+                    f"skipped_completed={sync_result.get('skipped_completed')}"
+                )
+        except Exception as sync_ex:
+            logging.error(f"[kb update auto-sync] kb={kb.id} failed: {sync_ex}", exc_info=True)
+
         errors = Connector2KbService.link_connectors(kb.id, [conn for conn in connectors], current_user.id)
         if errors:
             logging.error("Link KB errors: ", errors)
@@ -192,6 +221,44 @@ async def update():
         return get_json_result(data=kb)
     except Exception as e:
         return server_error_response(e)
+
+
+@manager.route('/sync_parser_config_to_docs', methods=['post'])  # noqa: F821
+@login_required
+@validate_request("kb_id")
+async def sync_parser_config_to_docs():
+    """Propagate selected KB.parser_config fields to all not-yet-completed docs.
+
+    Body:
+        kb_id: required.
+        fields: optional list of parser_config keys to sync. Defaults to ["llm_id"].
+        dry_run: optional bool, when true return counts without writing.
+
+    Only docs with run != DONE are affected; DONE docs are skipped.
+    """
+    req = await get_request_json()
+    kb_id = req["kb_id"]
+    fields = req.get("fields") or ["llm_id"]
+    dry_run = bool(req.get("dry_run", False))
+
+    e, kb = KnowledgebaseService.get_by_id(kb_id)
+    if not e:
+        return get_data_error_result(message="Can't find this dataset!")
+
+    if not KnowledgebaseService.accessible4deletion(kb_id, current_user.id):
+        return get_json_result(
+            data=False,
+            message='No authorization.',
+            code=RetCode.AUTHENTICATION_ERROR,
+        )
+
+    try:
+        result = DocumentService.sync_parser_config_fields_from_kb(
+            kb_id=kb_id, fields=fields, dry_run=dry_run,
+        )
+        return get_json_result(data=result)
+    except Exception as ex:
+        return server_error_response(ex)
 
 
 @manager.route('/update_metadata_setting', methods=['post'])  # noqa: F821

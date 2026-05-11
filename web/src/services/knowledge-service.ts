@@ -290,6 +290,21 @@ export const listDocument = (
 export const documentFilter = (kb_id: string) =>
   request.post(api.get_dataset_filter, { kb_id });
 
+// Sync selected parser_config fields from KB to all not-yet-completed docs.
+// fields default to ['llm_id']; DONE docs are never touched on the backend.
+export const syncKbParserConfigToDocs = ({
+  kb_id,
+  fields,
+  dry_run,
+}: {
+  kb_id: string;
+  fields?: string[];
+  dry_run?: boolean;
+}) =>
+  request.post(api.syncKbParserConfigToDocs, {
+    data: { kb_id, fields, dry_run },
+  });
+
 export const getMetaDataService = ({
   kb_id,
   doc_ids,

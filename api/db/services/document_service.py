@@ -492,6 +492,85 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def sync_parser_config_fields_from_kb(cls, kb_id, fields=None, dry_run=False):
+        """Copy selected parser_config fields from KB into all not-yet-completed docs.
+
+        "Not completed" = `run != TaskStatus.DONE.value` (covers UNSTART/RUNNING/CANCEL/FAIL).
+        DONE docs are never touched.
+
+        Args:
+            kb_id: target knowledgebase id.
+            fields: list of parser_config keys to copy. None/empty defaults to ["llm_id"]
+                — full replacement is intentionally not exposed here to avoid clobbering
+                unrelated parser settings on queued docs.
+            dry_run: when True, only count matched docs without writing.
+
+        Returns:
+            dict with: affected (count actually updated), candidate (count of not-completed
+            docs that matched), skipped_completed (count of DONE docs in this KB),
+            total (total doc count in this KB), fields (the fields used), kb_values
+            (the values pulled from KB for those fields).
+        """
+        if not fields:
+            fields = ["llm_id"]
+
+        ok, kb = KnowledgebaseService.get_by_id(kb_id)
+        if not ok:
+            return {"affected": 0, "candidate": 0, "skipped_completed": 0,
+                    "total": 0, "fields": fields, "kb_values": {},
+                    "error": "KB not found"}
+
+        kb_pc = kb.parser_config or {}
+        kb_values = {f: kb_pc.get(f) for f in fields}
+
+        total = cls.model.select().where(cls.model.kb_id == kb_id).count()
+        skipped_completed = cls.model.select().where(
+            (cls.model.kb_id == kb_id) & (cls.model.run == TaskStatus.DONE.value)
+        ).count()
+
+        candidates = list(
+            cls.model.select(cls.model.id, cls.model.parser_config)
+            .where(
+                (cls.model.kb_id == kb_id)
+                & (cls.model.run != TaskStatus.DONE.value)
+            )
+        )
+
+        if dry_run:
+            return {"affected": 0, "candidate": len(candidates),
+                    "skipped_completed": skipped_completed, "total": total,
+                    "fields": fields, "kb_values": kb_values}
+
+        # 量级保护:候选 doc 多时 /kb/update 会阻塞较久(每条 doc 一次 UPDATE SQL)。
+        # 当前未 batch 优化,只 log 提示运维监控;真要批量同步建议走
+        # /v1/admin/refresh_doc_fields 异步 reconcile 端点。
+        if len(candidates) > 500:
+            logging.warning(
+                f"[sync_parser_config] kb={kb_id} candidates={len(candidates)} > 500; "
+                f"逐条 save 会阻塞 /kb/update 请求线程,建议走 /admin/refresh_doc_fields 异步端点"
+            )
+
+        affected = 0
+        # 单事务包 N 条 update,减少 commit 开销,典型场景能从 N 次 round-trip 降到 1 次。
+        with DB.atomic():
+            for doc in candidates:
+                pc = dict(doc.parser_config or {})
+                changed = False
+                for f in fields:
+                    if pc.get(f) != kb_values[f]:
+                        pc[f] = kb_values[f]
+                        changed = True
+                if changed:
+                    doc.parser_config = pc
+                    doc.save()
+                    affected += 1
+
+        return {"affected": affected, "candidate": len(candidates),
+                "skipped_completed": skipped_completed, "total": total,
+                "fields": fields, "kb_values": kb_values}
+
+    @classmethod
+    @DB.connection_context()
     def get_all_doc_ids_by_kb_ids(cls, kb_ids):
         fields = [cls.model.id, cls.model.kb_id]
         docs = cls.model.select(*fields).where(cls.model.kb_id.in_(kb_ids))

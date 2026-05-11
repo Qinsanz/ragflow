@@ -87,6 +87,8 @@ export function SavingButton() {
                       : '',
                   },
                 });
+                // 后端 /kb/update 内部会自动 sync parser_config diff 字段到未完成 doc
+                // （见 api/apps/kb_app.py update endpoint），前端不再额外触发弹窗。
               })();
             }
           } catch (e) {

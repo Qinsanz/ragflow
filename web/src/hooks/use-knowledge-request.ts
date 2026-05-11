@@ -18,6 +18,7 @@ import kbService, {
   listTag,
   removeTag,
   renameTag,
+  syncKbParserConfigToDocs,
 } from '@/services/knowledge-service';
 import {
   useIsMutating,
@@ -261,6 +262,29 @@ export const useUpdateKnowledge = (shouldFetchList = false) => {
   });
 
   return { data, loading, saveKnowledgeConfiguration: mutateAsync };
+};
+
+// 把 KB 的 parser_config 选定字段同步到所有未完成解析的 doc.parser_config。
+// 默认只同步 llm_id（避免误覆盖排队中 doc 的其他解析参数）。
+// 保留作为运维入口 (Java 前端 / 运维脚本可直接调);后端 /kb/update 内部已自动 sync。
+export const useSyncKbParserConfigToDocs = () => {
+  const {
+    data,
+    isPending: loading,
+    mutateAsync,
+  } = useMutation({
+    mutationKey: ['syncKbParserConfigToDocs'],
+    mutationFn: async (params: {
+      kb_id: string;
+      fields?: string[];
+      dry_run?: boolean;
+    }) => {
+      const { data = {} } = await syncKbParserConfigToDocs(params);
+      return data;
+    },
+  });
+
+  return { data, loading, syncKbParserConfigToDocs: mutateAsync };
 };
 
 export const useFetchKnowledgeBaseConfiguration = (props?: {
