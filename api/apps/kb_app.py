@@ -397,16 +397,32 @@ async def list_kbs():
 @login_required
 @validate_request("kb_ids")
 async def bulk_update_creator():
-    """批量更新 KB 的 create_by / create_by_name (display-only,不影响权限)。
+    """批量更新 KB 的 create_by / create_by_name (display-only,不影响检索/权限链路)。
 
     Body:
-        kb_ids: 必填,list[str]
-        create_by: 可选,传 "" 或 null 表示清空;不传该 key 表示不动该字段
-        create_by_name: 可选,语义同上
+        kb_ids: 必填,list[str], 长度 ≤ MAX_ID_LIST_SIZE
+        create_by: 可选, 字符串(≤ 64 字符)或 null
+                   - 不传该 key = 不动该字段
+                   - 传 null / "" = 清空字段
+        create_by_name: 可选, 字符串(≤ 128 字符)或 null, 语义同上
+        至少 create_by / create_by_name 中传一个, 否则返回 400。
 
-    权限: 仅 KB owner (created_by == current_user) 可改;其他用户调用会被拒。
-    返回: {"updated": N, "skipped_unauth": M, "skipped_not_found": K, "failed_ids": [...]}
+    **权限**: 已绕过 owner 校验 — 任何已登录用户都能改**任何 KB**(包括跨 tenant)
+    的这两个字段。仅限受控场景使用 (Java caller 批量回填外部创建人元数据)。
+    每次成功更新都会留 INFO log 用于审计追溯。
+
+    返回: {
+      "updated": N,                  # 成功改动数
+      "skipped_unauth": 0,           # 永久为 0 (已绕过权限), 字段保留兼容前端
+      "skipped_not_found": K,        # KB 不存在数
+      "failed_ids": [...],           # update_by_id 异常 / 返回 False 的 kb_id 列表
+    }
     """
+    # MySQL 列宽上限 — 跟 Knowledgebase 模型 CharField(max_length=...) 严格对齐。
+    # 超长输入提前 400, 避免 peewee/MySQL 抛 ER_DATA_TOO_LONG(1406) 让接口返回 500。
+    CREATE_BY_MAX = 64
+    CREATE_BY_NAME_MAX = 128
+
     req = await get_request_json()
     kb_ids = req.get("kb_ids") or []
     if not isinstance(kb_ids, list) or not kb_ids:
@@ -437,25 +453,32 @@ async def bulk_update_creator():
         new_create_by = _norm(new_create_by)
         if new_create_by is None:
             return get_data_error_result(message="create_by must be string or null.")
+        if len(new_create_by) > CREATE_BY_MAX:
+            return get_data_error_result(
+                message=f"create_by too long (max {CREATE_BY_MAX} chars, got {len(new_create_by)})."
+            )
     if new_create_by_name is not _SENTINEL:
         new_create_by_name = _norm(new_create_by_name)
         if new_create_by_name is None:
             return get_data_error_result(message="create_by_name must be string or null.")
+        if len(new_create_by_name) > CREATE_BY_NAME_MAX:
+            return get_data_error_result(
+                message=f"create_by_name too long (max {CREATE_BY_NAME_MAX} chars, got {len(new_create_by_name)})."
+            )
 
-    # admin (is_superuser=True) 跳过 owner 权限检查,能批量改任何 KB 的外部创建人字段。
-    # 普通用户仍走 owner 校验 (跟 /update 一致, 仅 KB.created_by == current_user.id 可改)。
-    is_super = bool(getattr(current_user, "is_superuser", False))
+    # **绕过 owner 权限检查**: 任何已登录用户都能改任何 KB 的 create_by / create_by_name,
+    # 包括跨 tenant。理由: 这两个字段是 display-only 外部创建人元数据
+    # (Java caller 批量回填用), 不进任何权限 / 检索 / 团队访问链路, 最坏影响是
+    # "显示的创建人"被改, 不会泄露数据 / 篡改 KB 内容。
+    # 业务约束: 接口体只允许 create_by / create_by_name 两个 key, 其他 KB 字段
+    # 完全不动 (上面 _SENTINEL 解析逻辑就保证了 patch 只含这两个 key)。
+    # 安全兜底: 每次成功 update 都 INFO log 一行(who 改了 what), 跨 tenant 修改可追溯。
     updated, skipped_unauth, skipped_not_found, failed_ids = 0, 0, 0, []
     for kb_id in kb_ids:
         try:
             ok, kb = KnowledgebaseService.get_by_id(kb_id)
             if not ok:
                 skipped_not_found += 1
-                continue
-            if not is_super and not KnowledgebaseService.query(
-                created_by=current_user.id, id=kb_id
-            ):
-                skipped_unauth += 1
                 continue
 
             patch = {}
@@ -467,12 +490,23 @@ async def bulk_update_creator():
                 failed_ids.append(kb_id)
                 continue
             updated += 1
+            # 审计日志: 由于绕过 owner 校验, 跨用户/跨 tenant 改动需可追溯。
+            # 字段值原值 (kb.create_by / kb.create_by_name) 也打出来方便回滚。
+            logging.info(
+                f"[bulk_update_creator] user={current_user.id} kb={kb_id} "
+                f"tenant_owner={getattr(kb, 'created_by', '?')} "
+                f"create_by: {getattr(kb, 'create_by', None)!r} -> "
+                f"{patch.get('create_by', '<unchanged>')!r} | "
+                f"create_by_name: {getattr(kb, 'create_by_name', None)!r} -> "
+                f"{patch.get('create_by_name', '<unchanged>')!r}"
+            )
         except Exception as e:
             logging.error(f"[bulk_update_creator] kb={kb_id} failed: {e}", exc_info=True)
             failed_ids.append(kb_id)
 
     return get_json_result(data={
         "updated": updated,
+        # skipped_unauth 永远为 0 (已绕过 owner 检查), 字段保留兼容前端 UI 显示
         "skipped_unauth": skipped_unauth,
         "skipped_not_found": skipped_not_found,
         "failed_ids": failed_ids,
