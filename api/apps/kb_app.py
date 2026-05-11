@@ -349,6 +349,18 @@ async def list_kbs():
         )
 
     owner_ids = req.get("owner_ids", [])
+
+    # 外部创建人多选 IN 过滤（display-only 字段，不影响权限链路）。
+    # 同时支持 list[str] / "id1,id2" 字符串两种形态,方便 Java caller。
+    def _parse_str_list(raw):
+        if isinstance(raw, str):
+            return [s.strip() for s in raw.split(",") if s.strip()]
+        if isinstance(raw, list):
+            return [str(s).strip() for s in raw if s is not None and str(s).strip()]
+        return []
+    create_by = _parse_str_list(req.get("create_by", args.get("create_by")))
+    create_by_name = _parse_str_list(req.get("create_by_name", args.get("create_by_name")))
+
     try:
         # 标签筛选场景按业务要求返回全部匹配项，不受分页参数影响
         ignore_pagination = len(tag_ids) > 0
@@ -361,13 +373,17 @@ async def list_kbs():
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, query_page,
                 query_page_size, orderby, desc, keywords, parser_id, tag_ids,
-                ids=ids)
+                ids=ids,
+                create_by=create_by or None,
+                create_by_name=create_by_name or None)
         else:
             tenants = owner_ids
             kbs, total = KnowledgebaseService.get_by_tenant_ids(
                 tenants, current_user.id, 0,
                 0, orderby, desc, keywords, parser_id, tag_ids,
-                ids=ids)
+                ids=ids,
+                create_by=create_by or None,
+                create_by_name=create_by_name or None)
             kbs = [kb for kb in kbs if kb["tenant_id"] in tenants]
             total = len(kbs)
             if not ignore_pagination and page_number and items_per_page:

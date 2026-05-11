@@ -138,6 +138,7 @@ class KnowledgebaseService(CommonService):
                           orderby, desc, keywords,
                           parser_id=None, tag_ids=None,
                           ids=None,
+                          create_by=None, create_by_name=None,
                           ):
         # Get knowledge bases by tenant IDs with pagination and filtering
         # Args:
@@ -149,6 +150,8 @@ class KnowledgebaseService(CommonService):
         #     desc: Boolean indicating descending order
         #     keywords: Search keywords
         #     parser_id: Optional parser ID filter
+        #     create_by: Optional list of external creator IDs (IN filter, display-only)
+        #     create_by_name: Optional list of external creator names (IN filter, display-only)
         # Returns:
         #     Tuple of (knowledge_base_list, total_count)
         fields = [
@@ -165,6 +168,8 @@ class KnowledgebaseService(CommonService):
             cls.model.parser_id,
             cls.model.tag_id,
             cls.model.embd_id,
+            cls.model.create_by,
+            cls.model.create_by_name,
             User.nickname,
             User.avatar.alias('tenant_avatar'),
             cls.model.create_time,
@@ -192,6 +197,10 @@ class KnowledgebaseService(CommonService):
         if ids:
             # Java 侧批量按 KB id 拉取场景
             kbs = kbs.where(cls.model.id.in_(ids))
+        if create_by:
+            kbs = kbs.where(cls.model.create_by.in_(create_by))
+        if create_by_name:
+            kbs = kbs.where(cls.model.create_by_name.in_(create_by_name))
         if desc:
             kbs = kbs.order_by(cls.model.getter_by(orderby).desc())
         else:
@@ -202,7 +211,14 @@ class KnowledgebaseService(CommonService):
         if page_number and items_per_page:
             kbs = kbs.paginate(page_number, items_per_page)
 
-        return list(kbs.dicts()), count
+        kb_list = list(kbs.dicts())
+        # 用 create_by_name 替换 nickname (仅当外部 caller 传过 create_by_name).
+        # tenant_id / created_by 一律不动 — RAGFlow 权限链路(team_access / accessible)
+        # 仍然全部基于这两个字段。
+        for kb in kb_list:
+            if kb.get("create_by_name"):
+                kb["nickname"] = kb["create_by_name"]
+        return kb_list, count
 
     @classmethod
     @DB.connection_context()

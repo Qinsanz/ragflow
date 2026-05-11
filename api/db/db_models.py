@@ -860,6 +860,11 @@ class Knowledgebase(DataBaseModel):
     tenant_embd_id = IntegerField(null=True, help_text="id in tenant_llm", index=True)
     permission = CharField(max_length=16, null=False, help_text="me|team", default="me", index=True)
     created_by = CharField(max_length=32, null=False, index=True)
+    # 外部创建人(create_by / create_by_name): 仅用于列表展示替换 nickname,
+    # **不参与任何权限判定** — RAGFlow 权限链路仍然全部基于 tenant_id / created_by。
+    # 调用方 (Java 服务 / 外部脚本) 调 /v1/kb/create 时可选传入;两者都允许多选 IN 过滤。
+    create_by = CharField(max_length=64, null=True, help_text="external creator id (display only, no auth)", index=True)
+    create_by_name = CharField(max_length=128, null=True, help_text="external creator display name (overrides nickname in /v1/kb/list)", index=True)
     doc_num = IntegerField(default=0, index=True)
     token_num = IntegerField(default=0, index=True)
     chunk_num = IntegerField(default=0, index=True)
@@ -1524,6 +1529,9 @@ def migrate_db():
     alter_db_add_column(migrator, "knowledgebase", "raptor_task_finish_at", CharField(null=True))
     alter_db_add_column(migrator, "knowledgebase", "mindmap_task_id", CharField(max_length=32, null=True, help_text="Mindmap task ID", index=True))
     alter_db_add_column(migrator, "knowledgebase", "mindmap_task_finish_at", CharField(null=True))
+    # 外部创建人字段（display-only，不参与权限），调用方 /v1/kb/create 时可选传入
+    alter_db_add_column(migrator, "knowledgebase", "create_by", CharField(max_length=64, null=True, help_text="external creator id (display only, no auth)", index=True))
+    alter_db_add_column(migrator, "knowledgebase", "create_by_name", CharField(max_length=128, null=True, help_text="external creator display name (overrides nickname in /v1/kb/list)", index=True))
     alter_db_column_type(migrator, "tenant_llm", "api_key", TextField(null=True, help_text="API KEY"))
     alter_db_add_column(migrator, "tenant_llm", "status", CharField(max_length=1, null=False, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True))
     alter_db_add_column(migrator, "connector2kb", "auto_parse", CharField(max_length=1, null=False, default="1", index=False))
