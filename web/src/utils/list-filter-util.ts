@@ -51,3 +51,51 @@ export function buildOwnersFilter<T extends Record<string, any>>(
 
   return { field: 'owner', list: owners, label: 'Owner' };
 }
+
+/**
+ * 按 KB 列表里的某个字段聚合可选筛选项,空值/null 自动跳过。
+ * 用于 create_by / create_by_name 这类"外部 caller 可选传入,不一定每个 KB 都有值"的字段。
+ */
+export function groupListByTypeSkipEmpty<T extends Record<string, any>>(
+  list: T[],
+  idField: string,
+  labelField: string,
+) {
+  const out: FilterType[] = [];
+  list.forEach((x) => {
+    const id = x[idField];
+    if (id === null || id === undefined || id === '') return;
+    const label = x[labelField] || id;
+    const item = out.find((y) => y.id === id);
+    if (!item) {
+      out.push({ id: String(id), label: String(label), count: 1 });
+    } else {
+      item.count += 1;
+    }
+  });
+  return out;
+}
+
+export function buildCreateByFilter<T extends Record<string, any>>(
+  list: T[],
+  label = 'Create By',
+) {
+  return {
+    field: 'create_by',
+    list: groupListByTypeSkipEmpty(list, 'create_by', 'create_by'),
+    label,
+    canSearch: true,
+  };
+}
+
+export function buildCreateByNameFilter<T extends Record<string, any>>(
+  list: T[],
+  label = 'Create By Name',
+) {
+  return {
+    field: 'create_by_name',
+    list: groupListByTypeSkipEmpty(list, 'create_by_name', 'create_by_name'),
+    label,
+    canSearch: true,
+  };
+}

@@ -25,6 +25,10 @@ export interface ITestRetrievalRequestBody {
 
 export interface IFetchKnowledgeListRequestBody {
   owner_ids?: string[];
+  // 外部创建人多选 IN 过滤(display-only,不影响权限)。后端 /v1/kb/list 接受
+  // list[str] 或 "id1,id2" 字符串两种形态。
+  create_by?: string[];
+  create_by_name?: string[];
 }
 
 export interface IFetchKnowledgeListRequestParams {

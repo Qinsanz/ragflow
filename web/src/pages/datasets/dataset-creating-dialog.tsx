@@ -54,6 +54,10 @@ export function InputForm({ onOk }: IModalProps<any>) {
         .trim(),
       parser_id: z.string().optional(),
       pipeline_id: z.string().optional(),
+      // 外部创建人字段 (display-only,不影响权限链路)。空字符串后端会照存,
+      // 列表返回时 create_by_name 非空才会替换 nickname。
+      create_by: z.string().optional(),
+      create_by_name: z.string().optional(),
     })
     .superRefine((data, ctx) => {
       // When parseType === 1, parser_id is required
@@ -84,6 +88,8 @@ export function InputForm({ onOk }: IModalProps<any>) {
       parseType: 1,
       parser_id: '',
       embd_id: tenantInfo?.embd_id,
+      create_by: '',
+      create_by_name: '',
     },
   });
 
@@ -142,6 +148,47 @@ export function InputForm({ onOk }: IModalProps<any>) {
             layout={FormLayout.Vertical}
           />
         )}
+
+        <FormField
+          control={form.control}
+          name="create_by"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{t('knowledgeList.createBy', '创建人 ID')}</FormLabel>
+              <FormControl>
+                <Input
+                  placeholder={t(
+                    'knowledgeList.createByPlaceholder',
+                    '可选,外部用户 ID',
+                  )}
+                  {...field}
+                />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        <FormField
+          control={form.control}
+          name="create_by_name"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>
+                {t('knowledgeList.createByName', '创建人名称')}
+              </FormLabel>
+              <FormControl>
+                <Input
+                  placeholder={t(
+                    'knowledgeList.createByNamePlaceholder',
+                    '可选,展示替换 nickname',
+                  )}
+                  {...field}
+                />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
       </form>
     </Form>
   );

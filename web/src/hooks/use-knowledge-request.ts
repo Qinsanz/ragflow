@@ -152,6 +152,10 @@ export const useFetchNextKnowledgeListByPage = () => {
     },
     gcTime: 0,
     queryFn: async () => {
+      // filterValue.xxx 类型是 `string[] | Record<string, string[]>` (filter-popover
+      // 兼容嵌套筛选场景), 数据集列表只用平铺数组形态, 这里 Array.isArray 兜底缩窄类型。
+      const _arr = (v: unknown): string[] | undefined =>
+        Array.isArray(v) ? (v as string[]) : undefined;
       const { data } = await listDataset(
         {
           keywords: debouncedSearchString,
@@ -159,7 +163,10 @@ export const useFetchNextKnowledgeListByPage = () => {
           page: pagination.current,
         },
         {
-          owner_ids: filterValue.owner,
+          owner_ids: _arr(filterValue.owner),
+          // 外部创建人多选 IN 过滤,空数组 / undefined 后端都按"不过滤"处理
+          create_by: _arr(filterValue.create_by),
+          create_by_name: _arr(filterValue.create_by_name),
         },
       );
 
