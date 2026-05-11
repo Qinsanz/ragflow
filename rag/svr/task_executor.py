@@ -308,7 +308,10 @@ async def build_chunks(task, progress_callback):
         # 否则老索引上 must_not exists 过滤会命中全库
         doc["customer_tag_kwd"] = (meta or {}).get("customer_tags") or []
         if meta and meta.get("ext_json"):
-            # ext_json is a free-form text/JSON string; store under ext_tks (full-text analyzer)
+            # ext_json is a free-form text/JSON string; store under ext_tks (full-text analyzer)。
+            # 注:Milvus schema 字段叫 ext_json 不是 ext_tks。为了避免给 doc dict 多塞 key
+            # 影响 ES dynamic mapping / Infinity strict schema,只设 ext_tks;
+            # Milvus insert 内部带 ext_tks → ext_json 的 fallback(milvus_conn.py)。
             doc["ext_tks"] = meta["ext_json"]
     except Exception:
         logging.exception("Failed to read tags / ext_json from DocMetadata")

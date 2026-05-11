@@ -650,7 +650,11 @@ class MilvusConnection:
                 if has_customer_tag_field:
                     customer_tag_kwds.append(chunk.get("customer_tag_kwd", []) or [])
                 if has_ext_field:
-                    ext_val = chunk.get("ext_json", "") or ""
+                    # task_executor 主路径 chunk dict 上的字段名是 ext_tks(给 ES 用),
+                    # Milvus schema 字段叫 ext_json。ext_json 拿不到时回退到 ext_tks,
+                    # 避免主路径写入 Milvus 时 ext_json 列空白
+                    # (依赖异步 milvus_sync 补全会让用户在 Milvus 控制台看到空字段误以为丢数据)。
+                    ext_val = chunk.get("ext_json") or chunk.get("ext_tks") or ""
                     if not isinstance(ext_val, str):
                         ext_val = str(ext_val)
                     if len(ext_val) > EXT_JSON_MAX:
