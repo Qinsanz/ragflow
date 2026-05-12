@@ -138,8 +138,13 @@ class DocumentService(CommonService):
     # 注意:这个 SQL 片段里 `t1`.`tags` 引用的是外层 SELECT 的 Document 表别名。
     # peewee 把 `cls.model.select(...)` 链起头的第一张表自动 alias 成 t1, get_by_kb_id
     # 里 Document 始终是第一张表所以是 t1。如果以后改 query 的起头表, 这里要同步改。
+    #
+    # tags 列是 ListField (LongTextField 存 JSON 字符串)。老数据可能是 NULL 或空字符串,
+    # MySQL JSON_TABLE 对空字符串会报 "The document is empty",所以用
+    # NULLIF + IFNULL 把 NULL/'' 都归一成 '[]' 再喂进去。
     _USER_TAG_EXISTS_SQL = (
-        "EXISTS (SELECT 1 FROM JSON_TABLE(`t1`.`tags`, '$[*]' "
+        "EXISTS (SELECT 1 FROM JSON_TABLE("
+        "IFNULL(NULLIF(`t1`.`tags`, ''), '[]'), '$[*]' "
         "COLUMNS (v VARCHAR(255) PATH '$')) jt "
         "WHERE SUBSTRING_INDEX(jt.v, '_', 1) NOT IN ('dir','fileId','auth'))"
     )
@@ -202,10 +207,14 @@ class DocumentService(CommonService):
         # tags_filter / customer_tags_filter 来自前端下拉框,值是精确字符串。
         # JSON_OVERLAPS(doc_array, filter_array) = "doc 数组里任一项在 filter 列表里"
         # 即数组版的 IN。MySQL 8.0.17+ 支持。
+        # IFNULL(NULLIF(col, ''), '[]') 兜底:老数据可能是 NULL 或空字符串,
+        # JSON_OVERLAPS 对空串会报 "The document is empty"。
+        _safe_tags = fn.IFNULL(fn.NULLIF(cls.model.tags, ""), "[]")
+        _safe_ctags = fn.IFNULL(fn.NULLIF(cls.model.customer_tags, ""), "[]")
         if tags_filter:
-            docs = docs.where(fn.JSON_OVERLAPS(cls.model.tags, json.dumps(tags_filter, ensure_ascii=False)))
+            docs = docs.where(fn.JSON_OVERLAPS(_safe_tags, json.dumps(tags_filter, ensure_ascii=False)))
         if customer_tags_filter:
-            docs = docs.where(fn.JSON_OVERLAPS(cls.model.customer_tags, json.dumps(customer_tags_filter, ensure_ascii=False)))
+            docs = docs.where(fn.JSON_OVERLAPS(_safe_ctags, json.dumps(customer_tags_filter, ensure_ascii=False)))
 
         # has_empty_tags / has_non_empty_tags
         # 老语义:return_empty_metadata 同时也意味着 has_empty_tags(line 178 of pre-refactor)
@@ -218,10 +227,11 @@ class DocumentService(CommonService):
 
         # has_empty_customer_tags / has_non_empty_customer_tags
         # customer_tag 没有系统前缀,直接看 JSON_LENGTH 即可
+        # 同样用 _safe_ctags 兜底 NULL/空字符串
         if has_empty_customer_tags and not has_non_empty_customer_tags:
-            docs = docs.where(fn.JSON_LENGTH(fn.IFNULL(cls.model.customer_tags, "[]")) == 0)
+            docs = docs.where(fn.JSON_LENGTH(_safe_ctags) == 0)
         elif has_non_empty_customer_tags and not has_empty_customer_tags:
-            docs = docs.where(fn.JSON_LENGTH(fn.IFNULL(cls.model.customer_tags, "[]")) > 0)
+            docs = docs.where(fn.JSON_LENGTH(_safe_ctags) > 0)
 
         # return_empty_metadata: 排除已经有 metadata 行的 doc
         if return_empty_metadata:
