@@ -580,13 +580,28 @@ async def rm():
         return server_error_response(e)
 
 
+# qh-fork: field 兼容映射。前端可能传 ES chunk 字段名 (tag_kwd/customer_tag_kwd) 或
+# MySQL 列名 (tags/customer_tags)。统一归一化到 MySQL 列名,因为下面 aggregate_tags_by_kb_id
+# 走 MySQL,不依赖 ES chunk 是否同步。
+_TAG_FIELD_MAP = {
+    "tag_kwd": "tags",
+    "customer_tag_kwd": "customer_tags",
+    "tags": "tags",
+    "customer_tags": "customer_tags",
+}
+
+
 @manager.route('/<kb_id>/tags', methods=['GET'])  # noqa: F821
 @login_required
 def list_tags(kb_id):
     """List aggregated tags for a single KB.
 
     Query params:
-        field (optional): 'tag_kwd' (default, 业务标签) | 'customer_tag_kwd' (客户标签)
+        field (optional): 'tag_kwd' | 'tags' (default) | 'customer_tag_kwd' | 'customer_tags'
+
+    qh-fork: 改走 MySQL document.tags / customer_tags 聚合, 不再走 ES chunk_kwd。
+    原因: ES 聚合只看到"已解析 + 同步过 chunk_kwd"的 doc, 未解析 doc 的 tag (MySQL 里有)
+    被漏掉, 上传/编辑弹窗的下拉看到的标签不全。MySQL 是 tag 的权威源, 直接聚合保正确。
     """
     if not KnowledgebaseService.accessible(kb_id, current_user.id):
         return get_json_result(
@@ -595,12 +610,9 @@ def list_tags(kb_id):
             code=RetCode.AUTHENTICATION_ERROR
         )
 
-    # 老 caller 不传 field → tag_kwd，保持向后兼容；非法值由 retriever.all_tags 降级
-    field = request.args.get("field", "tag_kwd")
-    tenants = UserTenantService.get_tenants_by_user_id(current_user.id)
-    tags = []
-    for tenant in tenants:
-        tags += settings.retriever.all_tags(tenant["tenant_id"], [kb_id], field=field)
+    raw_field = request.args.get("field", "tags")
+    mysql_field = _TAG_FIELD_MAP.get(raw_field, "tags")
+    tags = DocumentService.aggregate_tags_by_kb_id(kb_id, field=mysql_field)
     return get_json_result(data=tags)
 
 
@@ -611,9 +623,12 @@ def list_tags_from_kbs():
 
     Query params:
         kb_ids: comma-separated kb id list
-        field (optional): 'tag_kwd' (default) | 'customer_tag_kwd'
+        field (optional): 'tag_kwd' | 'tags' (default) | 'customer_tag_kwd' | 'customer_tags'
+
+    qh-fork: 同 list_tags, 改走 MySQL 聚合。多 KB 时把每个 KB 的 [(tag, count), ...] 合并:
+    同一 tag 在不同 KB 出现就累加 count。
     """
-    kb_ids = request.args.get("kb_ids", "").split(",")
+    kb_ids = [k for k in request.args.get("kb_ids", "").split(",") if k]
     for kb_id in kb_ids:
         if not KnowledgebaseService.accessible(kb_id, current_user.id):
             return get_json_result(
@@ -622,11 +637,13 @@ def list_tags_from_kbs():
                 code=RetCode.AUTHENTICATION_ERROR
             )
 
-    field = request.args.get("field", "tag_kwd")
-    tenants = UserTenantService.get_tenants_by_user_id(current_user.id)
-    tags = []
-    for tenant in tenants:
-        tags += settings.retriever.all_tags(tenant["tenant_id"], kb_ids, field=field)
+    raw_field = request.args.get("field", "tags")
+    mysql_field = _TAG_FIELD_MAP.get(raw_field, "tags")
+    merged = {}
+    for kb_id in kb_ids:
+        for tag, cnt in DocumentService.aggregate_tags_by_kb_id(kb_id, field=mysql_field):
+            merged[tag] = merged.get(tag, 0) + cnt
+    tags = sorted(merged.items(), key=lambda x: (-x[1], x[0]))
     return get_json_result(data=tags)
 
 
