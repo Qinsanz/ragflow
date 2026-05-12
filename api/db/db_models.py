@@ -918,6 +918,11 @@ class Document(DataBaseModel):
     tags = ListField(default=[], help_text="document tags", index=False)
     customer_tags = ListField(default=[], help_text="customer-edited tags", index=False)
     ext_json = LongTextField(null=True, default="", help_text="document extension JSON/text (free-form, supports long content)")
+    # qh-fork: 物化 "tags 里是否有非系统前缀 (dir_/fileId_/auth_) 的用户 tag"。
+    # 列表 has_*_tags 筛选直接走这个字段, 避免每次扫 tags JSON。
+    # 写 tags 的入口会自动同步 (DocumentService.update_by_id), 老数据走
+    # /v1/admin/refresh_doc_fields 一次性回刷。
+    has_user_tags = IntegerField(default=0, help_text="0/1: tags has any user-added (non-system-prefix) tag", index=True)
 
     run = CharField(max_length=1, null=True, help_text="start to run processing or cancel.(1: run it; 2: cancel)", default="0", index=True)
     status = CharField(max_length=1, null=True, help_text="is it validate(0: wasted, 1: validate)", default="1", index=True)
@@ -1558,6 +1563,8 @@ def migrate_db():
     alter_db_add_column(migrator, "document", "tags", ListField(default=[], help_text="document tags", index=False))
     alter_db_add_column(migrator, "document", "customer_tags", ListField(default=[], help_text="customer-edited tags", index=False))
     alter_db_add_column(migrator, "document", "ext_json", LongTextField(null=True, default="", help_text="document extension JSON/text"))
+    # qh-fork: 物化标志位, 让 has_*_tags 筛选走索引, 不再每次解析 tags JSON
+    alter_db_add_column(migrator, "document", "has_user_tags", IntegerField(default=0, help_text="0/1: tags has any user-added tag", index=True))
 
     # qh-fork: 文档列表分页复合索引。/v1/document/list 主路径排序字段是 create_time
     # 或 update_time, 没复合索引时 EXPLAIN 是 Using filesort, 几万 doc 的 KB 翻页慢。
@@ -1565,6 +1572,7 @@ def migrate_db():
     for _idx_sql in [
         "ALTER TABLE document ADD INDEX idx_document_kb_create (kb_id, create_time DESC)",
         "ALTER TABLE document ADD INDEX idx_document_kb_update (kb_id, update_time DESC)",
+        "ALTER TABLE document ADD INDEX idx_document_kb_has_user_tags (kb_id, has_user_tags)",
     ]:
         try:
             DB.execute_sql(_idx_sql)

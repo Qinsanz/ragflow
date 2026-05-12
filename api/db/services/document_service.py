@@ -24,7 +24,7 @@ from datetime import datetime
 from io import BytesIO
 
 import xxhash
-from peewee import fn, Case, JOIN, SQL
+from peewee import fn, Case, JOIN
 
 from api.constants import IMG_BASE64_PREFIX, FILE_NAME_LEN_LIMIT
 from api.db import PIPELINE_SPECIAL_PROGRESS_FREEZE_TASK_TYPES, FileType, UserTenantRole, CanvasCategory
@@ -77,6 +77,7 @@ class DocumentService(CommonService):
             cls.model.tags,
             cls.model.customer_tags,
             cls.model.ext_json,
+            cls.model.has_user_tags,
         ]
 
     @classmethod
@@ -129,25 +130,31 @@ class DocumentService(CommonService):
             raise RuntimeError("Exceed the maximum length of file name!")
         return True
 
-    # 系统 tag 前缀(由 ragflow 自动注入,代表目录 / 文件 ID / 权限,不算"用户加的 tag"):
+    # 系统 tag 前缀(由外部系统/Java 层注入,代表目录 / 文件 ID / 权限,不算"用户加的 tag"):
     #   dir_<folder>  fileId_<id>  auth_<role>
     # has_empty_tags / has_non_empty_tags 判断的是"剔除系统 tag 后是否还有用户 tag"。
-    # SQL 里用 SUBSTRING_INDEX(tag, '_', 1) IN (...) 比 3 个 LIKE 既精确(_ 在 LIKE
-    # 里是单字符通配会误匹配)又更短。
-    #
-    # 注意:这个 SQL 片段里 `t1`.`tags` 引用的是外层 SELECT 的 Document 表别名。
-    # peewee 把 `cls.model.select(...)` 链起头的第一张表自动 alias 成 t1, get_by_kb_id
-    # 里 Document 始终是第一张表所以是 t1。如果以后改 query 的起头表, 这里要同步改。
-    #
-    # tags 列是 ListField (LongTextField 存 JSON 字符串)。老数据可能是 NULL 或空字符串,
-    # MySQL JSON_TABLE 对空字符串会报 "The document is empty",所以用
-    # NULLIF + IFNULL 把 NULL/'' 都归一成 '[]' 再喂进去。
-    _USER_TAG_EXISTS_SQL = (
-        "EXISTS (SELECT 1 FROM JSON_TABLE("
-        "IFNULL(NULLIF(`t1`.`tags`, ''), '[]'), '$[*]' "
-        "COLUMNS (v VARCHAR(255) PATH '$')) jt "
-        "WHERE SUBSTRING_INDEX(jt.v, '_', 1) NOT IN ('dir','fileId','auth'))"
-    )
+    _SYSTEM_TAG_PREFIXES = ("dir_", "fileId_", "auth_")
+
+    @classmethod
+    def _compute_has_user_tags(cls, tags) -> int:
+        """tags 数组里是否有不以系统前缀开头的 tag。NULL/空/全是系统 tag → 0,有用户 tag → 1。"""
+        if not tags:
+            return 0
+        for t in tags:
+            if not isinstance(t, str):
+                continue
+            if not any(t.startswith(p) for p in cls._SYSTEM_TAG_PREFIXES):
+                return 1
+        return 0
+
+    @classmethod
+    @DB.connection_context()
+    def update_by_id(cls, pid, data):
+        # qh-fork: 写 tags 时同步把 has_user_tags 物化字段算好一起写,
+        # 这样 has_*_tags 筛选走索引, 不用每次扫 JSON。
+        if "tags" in data and "has_user_tags" not in data:
+            data["has_user_tags"] = cls._compute_has_user_tags(data["tags"])
+        return super().update_by_id(pid, data)
 
     @classmethod
     @DB.connection_context()
@@ -217,17 +224,17 @@ class DocumentService(CommonService):
             docs = docs.where(fn.JSON_OVERLAPS(_safe_ctags, json.dumps(customer_tags_filter, ensure_ascii=False)))
 
         # has_empty_tags / has_non_empty_tags
-        # 老语义:return_empty_metadata 同时也意味着 has_empty_tags(line 178 of pre-refactor)
-        # has_*_tags 同时为 true 时老代码两个分支都 append → 退化成不过滤,这里也保留
+        # 用物化字段 has_user_tags (写 tags 时同步, 老数据走 /v1/admin/refresh_doc_fields 回刷)。
+        # 走 (kb_id, has_user_tags) 复合索引, 几万 doc 的 KB 也是毫秒级。
+        # 老语义:return_empty_metadata 蕴含 has_empty_tags。两个 has_*_tags 同时 true 退化成不过滤。
         effective_has_empty_tags = has_empty_tags or return_empty_metadata
         if effective_has_empty_tags and not has_non_empty_tags:
-            docs = docs.where(SQL("NOT " + cls._USER_TAG_EXISTS_SQL))
+            docs = docs.where(cls.model.has_user_tags == 0)
         elif has_non_empty_tags and not effective_has_empty_tags:
-            docs = docs.where(SQL(cls._USER_TAG_EXISTS_SQL))
+            docs = docs.where(cls.model.has_user_tags == 1)
 
         # has_empty_customer_tags / has_non_empty_customer_tags
-        # customer_tag 没有系统前缀,直接看 JSON_LENGTH 即可
-        # 同样用 _safe_ctags 兜底 NULL/空字符串
+        # customer_tag 没有系统前缀,JSON_LENGTH 直接查就行 (单表函数, 不涉及 lateral, MySQL 8 稳定支持)
         if has_empty_customer_tags and not has_non_empty_customer_tags:
             docs = docs.where(fn.JSON_LENGTH(_safe_ctags) == 0)
         elif has_non_empty_customer_tags and not has_empty_customer_tags:
@@ -310,7 +317,7 @@ class DocumentService(CommonService):
         if suffix:
             query = query.where(cls.model.suffix.in_(suffix))
 
-        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags, cls.model.customer_tags, cls.model.ext_json)
+        rows = query.select(cls.model.run, cls.model.suffix, cls.model.id, cls.model.tags, cls.model.customer_tags, cls.model.ext_json, cls.model.has_user_tags)
         total = rows.count()
 
         suffix_counter = {}
@@ -369,23 +376,24 @@ class DocumentService(CommonService):
 
         metadata_counter["empty_metadata"] = {"true": empty_metadata_count}
 
-        # Count empty tags and non-empty tags (exclude system tags)
+        # Count empty tags and non-empty tags
+        # 优先用物化字段 has_user_tags (跟列表 has_*_tags 筛选语义保持一致),
+        # 没物化的老 doc fallback 到逐项前缀判断。
+        # 这样: 列表筛选返回的数 == 这里给侧栏的数, 不会跑偏。
         empty_tags_count = 0
         non_empty_tags_count = 0
         empty_customer_tags_count = 0
         non_empty_customer_tags_count = 0
         for row in rows:
-            tags = row.tags or []
-            # Filter out system tags for empty/non-empty count
-            user_tags = [tag for tag in tags if not (
-                tag.startswith('dir_') or
-                tag.startswith('fileId_') or
-                tag.startswith('auth_')
-            )]
-            if not user_tags or len(user_tags) == 0:
-                empty_tags_count += 1
-            else:
+            hut = getattr(row, "has_user_tags", None)
+            if hut is None:
+                # 真没物化(老数据未刷):按当前逻辑算一遍
+                tags = row.tags or []
+                hut = cls._compute_has_user_tags(tags)
+            if hut:
                 non_empty_tags_count += 1
+            else:
+                empty_tags_count += 1
 
             # customer_tags 无系统前缀, 直接按长度判断
             ctags = [t for t in (row.customer_tags or []) if t and t.strip()]
@@ -615,7 +623,40 @@ class DocumentService(CommonService):
 
     @classmethod
     @DB.connection_context()
+    def aggregate_tags_by_kb_id(cls, kb_id, field="tags"):
+        """从 MySQL document.tags / customer_tags 聚合, 返回 [(tag, count), ...]。
+
+        替代 ES 的 retriever.all_tags - 那个走 chunk_kwd 字段聚合, 未解析 doc 的 tag
+        进不了 ES 所以下拉看不到。MySQL 是 tag 的权威源 (新建/编辑时直接写 MySQL),
+        没有"必须解析才能看到"的滞后问题。
+        """
+        if field not in ("tags", "customer_tags"):
+            field = "tags"
+        col = cls.model.tags if field == "tags" else cls.model.customer_tags
+        rows = cls.model.select(cls.model.id, col).where(cls.model.kb_id == kb_id).dicts()
+        counter = {}
+        for r in rows:
+            arr = r.get(field) or []
+            if not isinstance(arr, list):
+                continue
+            for t in arr:
+                if not isinstance(t, str):
+                    continue
+                t = t.strip()
+                if not t:
+                    continue
+                counter[t] = counter.get(t, 0) + 1
+        # 跟 ES all_tags 返回格式一致: [(tag, count), ...] 按 count 降序
+        return sorted(counter.items(), key=lambda x: (-x[1], x[0]))
+
+    @classmethod
+    @DB.connection_context()
     def insert(cls, doc):
+        # qh-fork: 跟 update_by_id 对称, insert 时也算好 has_user_tags 一起写,
+        # 这样 upload/finalize_stored_upload 等新建路径不会漏物化字段。
+        # 调用方显式传了 has_user_tags 则尊重 (避免覆盖外部反序列化结果)。
+        if "tags" in doc and "has_user_tags" not in doc:
+            doc["has_user_tags"] = cls._compute_has_user_tags(doc.get("tags"))
         if not cls.save(**doc):
             raise RuntimeError("Database error (Document)!")
         if not KnowledgebaseService.atomic_increase_doc_num_by_id(doc["kb_id"]):

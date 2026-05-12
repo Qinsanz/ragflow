@@ -1430,3 +1430,90 @@ async def refresh_doc_fields():
         f"duration={data['duration_sec']}s"
     )
     return get_json_result(data=data)
+
+
+# qh-fork: 物化字段 has_user_tags 一次性回刷接口
+# document.has_user_tags 是 DocumentService.update_by_id 写 tags 时自动算出的物化字段,
+# 但老数据 + 外部 SQL/connector 直接 UPDATE document.tags 的路径不走 service,
+# 这些 doc 的 has_user_tags 跟实际 tags 不一致。
+# 此接口扫一遍 document 表, 按当前 tags 重算 has_user_tags, 仅在值不一致时 UPDATE。
+#
+# 用法:
+#   POST /api/v1/admin/refresh_doc_fields_has_user_tags
+#   body:
+#     {"kb_id": "xxx"}           - 只刷某个 KB
+#     {"kb_ids": ["x","y"]}      - 刷一批 KB
+#     {}                         - 刷全库 (要求 superuser)
+#     {"dry_run": true}          - 只统计不写
+#     {"batch_size": 1000}       - 分批 SELECT, 默认 2000, 最大 10000
+@manager.route("/admin/refresh_doc_fields_has_user_tags", methods=["POST"])  # noqa: F821
+@login_required
+async def refresh_doc_fields_has_user_tags():
+    from api.db.db_models import Document
+    from api.db.services.document_service import DocumentService
+    from api.db.services.knowledgebase_service import KnowledgebaseService
+    from api.common.check_team_permission import check_kb_team_permission
+    from api.utils.api_utils import server_error_response
+
+    req = (await get_request_json()) or {}
+    kb_id = req.get("kb_id")
+    kb_ids = req.get("kb_ids") or None
+    if kb_id and kb_ids:
+        kb_ids = list(set(kb_ids + [kb_id]))
+    elif kb_id:
+        kb_ids = [kb_id]
+    dry_run = bool(req.get("dry_run", False))
+    batch_size = max(1, min(int(req.get("batch_size", 2000)), 10000))
+
+    # 全库刷必须 superuser
+    if not kb_ids and not getattr(current_user, "is_superuser", False):
+        return get_json_result(
+            code=RetCode.PERMISSION_ERROR,
+            message="刷全库需要 superuser 权限, 不传 kb_id/kb_ids 时进入全库模式"
+        )
+
+    # 单 / 多 KB 模式: 校验权限
+    if kb_ids:
+        for k in kb_ids:
+            ok, _kb = KnowledgebaseService.get_by_id(k)
+            if not ok:
+                return get_json_result(code=RetCode.NOT_FOUND, message=f"KB {k} not found")
+            if not getattr(current_user, "is_superuser", False) and not check_kb_team_permission(current_user.id, k):
+                return get_json_result(code=RetCode.PERMISSION_ERROR, message=f"No permission for KB {k}")
+
+    def _do():
+        scanned = 0
+        updated = 0
+        # 用 ID 做 cursor 分页, 避免 OFFSET 在大表上的性能问题
+        last_id = ""
+        while True:
+            q = Document.select(Document.id, Document.tags, Document.has_user_tags).where(Document.id > last_id)
+            if kb_ids:
+                q = q.where(Document.kb_id.in_(kb_ids))
+            q = q.order_by(Document.id.asc()).limit(batch_size)
+            rows = list(q.dicts())
+            if not rows:
+                break
+            for r in rows:
+                tags = r.get("tags") or []
+                expected = DocumentService._compute_has_user_tags(tags)
+                actual = int(r.get("has_user_tags") or 0)
+                if expected != actual:
+                    if not dry_run:
+                        Document.update(has_user_tags=expected).where(Document.id == r["id"]).execute()
+                    updated += 1
+            scanned += len(rows)
+            last_id = rows[-1]["id"]
+        return {
+            "scanned": scanned,
+            ("would_update" if dry_run else "updated"): updated,
+            "kb_ids": kb_ids,
+            "dry_run": dry_run,
+        }
+
+    try:
+        data = await asyncio.get_event_loop().run_in_executor(None, _do)
+        logger.info(f"[refresh_doc_fields_has_user_tags] kb_ids={kb_ids} dry_run={dry_run} result={data}")
+        return get_json_result(data=data)
+    except Exception as e:
+        return server_error_response(e)
