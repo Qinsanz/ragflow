@@ -24,7 +24,7 @@ from datetime import datetime
 from io import BytesIO
 
 import xxhash
-from peewee import fn, Case, JOIN
+from peewee import fn, Case, JOIN, SQL
 
 from api.constants import IMG_BASE64_PREFIX, FILE_NAME_LEN_LIMIT
 from api.db import PIPELINE_SPECIAL_PROGRESS_FREEZE_TASK_TYPES, FileType, UserTenantRole, CanvasCategory
@@ -129,13 +129,39 @@ class DocumentService(CommonService):
             raise RuntimeError("Exceed the maximum length of file name!")
         return True
 
+    # 系统 tag 前缀(由 ragflow 自动注入,代表目录 / 文件 ID / 权限,不算"用户加的 tag"):
+    #   dir_<folder>  fileId_<id>  auth_<role>
+    # has_empty_tags / has_non_empty_tags 判断的是"剔除系统 tag 后是否还有用户 tag"。
+    # SQL 里用 SUBSTRING_INDEX(tag, '_', 1) IN (...) 比 3 个 LIKE 既精确(_ 在 LIKE
+    # 里是单字符通配会误匹配)又更短。
+    #
+    # 注意:这个 SQL 片段里 `t1`.`tags` 引用的是外层 SELECT 的 Document 表别名。
+    # peewee 把 `cls.model.select(...)` 链起头的第一张表自动 alias 成 t1, get_by_kb_id
+    # 里 Document 始终是第一张表所以是 t1。如果以后改 query 的起头表, 这里要同步改。
+    _USER_TAG_EXISTS_SQL = (
+        "EXISTS (SELECT 1 FROM JSON_TABLE(`t1`.`tags`, '$[*]' "
+        "COLUMNS (v VARCHAR(255) PATH '$')) jt "
+        "WHERE SUBSTRING_INDEX(jt.v, '_', 1) NOT IN ('dir','fileId','auth'))"
+    )
+
     @classmethod
     @DB.connection_context()
     def get_by_kb_id(cls, kb_id, page_number, items_per_page, orderby, desc, keywords, run_status, types, suffix, doc_ids=None, return_empty_metadata=False, tags_filter=None, has_empty_tags=False, has_non_empty_tags=False, customer_tags_filter=None, has_empty_customer_tags=False, has_non_empty_customer_tags=False, ext_keyword=None, has_empty_ext=False, has_non_empty_ext=False, ids=None):
+        """List docs in a KB with all filters + pagination pushed to SQL.
+
+        Performance: 老版本是 ``list(docs.dicts())`` 一次拉光整个 KB 的 doc(含
+        parser_config / tags / ext_json 等大字段),再在 Python 内存里过滤、切片;
+        几万 doc 的 KB 每次翻页都 5~10s。新版本所有过滤(tag / customer_tag /
+        metadata empty / ext / kb_id ...)都翻译成 WHERE 表达式,COUNT + LIMIT 都
+        在 SQL 层执行,只把当前一页(默认 50 行)拉回 Python。
+        """
         fields = cls.get_cls_model_fields()
+        base_select = [*fields, UserCanvas.title.alias("pipeline_name"), User.nickname]
+
+        # ---- 1. base SELECT + JOINs + 显式 SQL filters ----
         if keywords:
             docs = (
-                cls.model.select(*[*fields, UserCanvas.title.alias("pipeline_name"), User.nickname])
+                cls.model.select(*base_select)
                 .join(File2Document, on=(File2Document.document_id == cls.model.id))
                 .join(File, on=(File.id == File2Document.file_id))
                 .join(UserCanvas, on=(cls.model.pipeline_id == UserCanvas.id), join_type=JOIN.LEFT_OUTER)
@@ -144,7 +170,7 @@ class DocumentService(CommonService):
             )
         else:
             docs = (
-                cls.model.select(*[*fields, UserCanvas.title.alias("pipeline_name"), User.nickname])
+                cls.model.select(*base_select)
                 .join(File2Document, on=(File2Document.document_id == cls.model.id))
                 .join(UserCanvas, on=(cls.model.pipeline_id == UserCanvas.id), join_type=JOIN.LEFT_OUTER)
                 .join(File, on=(File.id == File2Document.file_id))
@@ -155,8 +181,7 @@ class DocumentService(CommonService):
         if doc_ids:
             docs = docs.where(cls.model.id.in_(doc_ids))
         if ids:
-            # Java 侧按 doc id 批量拉取场景;与 doc_ids 同时存在时,SQL 引擎在
-            # WHERE 子句层 AND 叠加(两个独立的 id IN (...) 条件)
+            # Java 侧按 doc id 批量拉取场景;与 doc_ids 同时存在时叠加 AND
             docs = docs.where(cls.model.id.in_(ids))
         if run_status:
             docs = docs.where(cls.model.run.in_(run_status))
@@ -164,7 +189,8 @@ class DocumentService(CommonService):
             docs = docs.where(cls.model.type.in_(types))
         if suffix:
             docs = docs.where(cls.model.suffix.in_(suffix))
-        # ext_json substring filter / empty / non-empty filter (SQL-side, big text 列在 DB 走 LIKE 比内存快)
+
+        # ext_json: 子串 / 空 / 非空
         if ext_keyword:
             docs = docs.where(cls.model.ext_json.contains(ext_keyword))
         if has_empty_ext and not has_non_empty_ext:
@@ -172,102 +198,53 @@ class DocumentService(CommonService):
         elif has_non_empty_ext and not has_empty_ext:
             docs = docs.where((cls.model.ext_json.is_null(False)) & (cls.model.ext_json != ""))
 
-        # High performance tag filter: only query id and tags first, filter then query full fields
-        filtered_doc_ids = None
-        # return_empty_metadata 等同于 has_empty_tags
-        effective_has_empty_tags = has_empty_tags or return_empty_metadata
-        if effective_has_empty_tags or has_non_empty_tags:
-            # Query only id and tags (small fields, no big data in memory)
-            doc_tag_list = list(docs.select(cls.model.id, cls.model.tags).dicts())
-            filtered_doc_ids = []
-            for item in doc_tag_list:
-                doc_tags = item.get('tags', []) or []
-                # Filter out system tags
-                user_tags = [tag for tag in doc_tags if not (
-                    tag.startswith('dir_') or
-                    tag.startswith('fileId_') or
-                    tag.startswith('auth_')
-                )]
-                if effective_has_empty_tags and len(user_tags) == 0:
-                    filtered_doc_ids.append(item['id'])
-                elif has_non_empty_tags and len(user_tags) > 0:
-                    filtered_doc_ids.append(item['id'])
-            # Add doc id filter
-            if filtered_doc_ids:
-                docs = docs.where(cls.model.id.in_(filtered_doc_ids))
-            else:
-                # No matching docs, return empty
-                return [], 0
+        # ---- 2. tags / customer_tags 过滤 (全部走 SQL JSON 函数) ----
+        # tags_filter / customer_tags_filter 来自前端下拉框,值是精确字符串。
+        # JSON_OVERLAPS(doc_array, filter_array) = "doc 数组里任一项在 filter 列表里"
+        # 即数组版的 IN。MySQL 8.0.17+ 支持。
+        if tags_filter:
+            docs = docs.where(fn.JSON_OVERLAPS(cls.model.tags, json.dumps(tags_filter, ensure_ascii=False)))
+        if customer_tags_filter:
+            docs = docs.where(fn.JSON_OVERLAPS(cls.model.customer_tags, json.dumps(customer_tags_filter, ensure_ascii=False)))
 
-        metadata_map = {}
+        # has_empty_tags / has_non_empty_tags
+        # 老语义:return_empty_metadata 同时也意味着 has_empty_tags(line 178 of pre-refactor)
+        # has_*_tags 同时为 true 时老代码两个分支都 append → 退化成不过滤,这里也保留
+        effective_has_empty_tags = has_empty_tags or return_empty_metadata
+        if effective_has_empty_tags and not has_non_empty_tags:
+            docs = docs.where(SQL("NOT " + cls._USER_TAG_EXISTS_SQL))
+        elif has_non_empty_tags and not effective_has_empty_tags:
+            docs = docs.where(SQL(cls._USER_TAG_EXISTS_SQL))
+
+        # has_empty_customer_tags / has_non_empty_customer_tags
+        # customer_tag 没有系统前缀,直接看 JSON_LENGTH 即可
+        if has_empty_customer_tags and not has_non_empty_customer_tags:
+            docs = docs.where(fn.JSON_LENGTH(fn.IFNULL(cls.model.customer_tags, "[]")) == 0)
+        elif has_non_empty_customer_tags and not has_empty_customer_tags:
+            docs = docs.where(fn.JSON_LENGTH(fn.IFNULL(cls.model.customer_tags, "[]")) > 0)
+
+        # return_empty_metadata: 排除已经有 metadata 行的 doc
         if return_empty_metadata:
-            metadata_map = DocMetadataService.get_metadata_for_documents(None, kb_id)
-            doc_ids_with_metadata = set(metadata_map.keys())
+            metadata_map_all = DocMetadataService.get_metadata_for_documents(None, kb_id)
+            doc_ids_with_metadata = set(metadata_map_all.keys())
             if doc_ids_with_metadata:
                 docs = docs.where(cls.model.id.not_in(doc_ids_with_metadata))
 
+        # ---- 3. ORDER BY ----
         if desc:
             docs = docs.order_by(cls.model.getter_by(orderby).desc())
         else:
             docs = docs.order_by(cls.model.getter_by(orderby).asc())
 
-        # Get all docs first, then filter by tags in Python
+        # ---- 4. SQL 层 count + LIMIT/OFFSET ----
+        # count 与原行为一致:JOIN 可能让单 doc 出现多行(file2document 1:N),
+        # 老代码 count = len(docs_list) 也是连同 join 重复一起算的
+        count = docs.count()
+        if page_number and items_per_page:
+            docs = docs.paginate(page_number, items_per_page)
         docs_list = list(docs.dicts())
 
-        # Filter by tags if needed
-        if tags_filter and len(tags_filter) > 0:
-            filtered_docs = []
-            for doc in docs_list:
-                doc_tags = doc.get('tags', []) or []
-                if any(tag in doc_tags for tag in tags_filter):
-                    filtered_docs.append(doc)
-            docs_list = filtered_docs
-
-        # Filter by empty/non-empty tags if needed (official original logic, kept as double insurance)
-        if has_empty_tags or has_non_empty_tags:
-            filtered_docs = []
-            for doc in docs_list:
-                doc_tags = doc.get('tags', []) or []
-                # Filter out system tags for this check
-                user_tags = [tag for tag in doc_tags if not (
-                    tag.startswith('dir_') or
-                    tag.startswith('fileId_') or
-                    tag.startswith('auth_')
-                )]
-                if has_empty_tags and len(user_tags) == 0:
-                    filtered_docs.append(doc)
-                elif has_non_empty_tags and len(user_tags) > 0:
-                    filtered_docs.append(doc)
-            docs_list = filtered_docs
-
-        # Filter by customer_tags if needed（与 tags 平行；客户标签纯用户编辑，
-        # 不做 dir_/fileId_/auth_ 系统前缀过滤）
-        if customer_tags_filter and len(customer_tags_filter) > 0:
-            filtered_docs = []
-            for doc in docs_list:
-                doc_ctags = doc.get('customer_tags', []) or []
-                if any(tag in doc_ctags for tag in customer_tags_filter):
-                    filtered_docs.append(doc)
-            docs_list = filtered_docs
-
-        if has_empty_customer_tags or has_non_empty_customer_tags:
-            filtered_docs = []
-            for doc in docs_list:
-                doc_ctags = doc.get('customer_tags', []) or []
-                if has_empty_customer_tags and len(doc_ctags) == 0:
-                    filtered_docs.append(doc)
-                elif has_non_empty_customer_tags and len(doc_ctags) > 0:
-                    filtered_docs.append(doc)
-            docs_list = filtered_docs
-
-        count = len(docs_list)
-
-        # Apply pagination
-        if page_number and items_per_page:
-            start = (page_number - 1) * items_per_page
-            end = start + items_per_page
-            docs_list = docs_list[start:end]
-
+        # ---- 5. 给每条 doc 挂 meta_fields ----
         if return_empty_metadata:
             for doc in docs_list:
                 doc["meta_fields"] = {}

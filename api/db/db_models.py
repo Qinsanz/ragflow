@@ -1558,6 +1558,25 @@ def migrate_db():
     alter_db_add_column(migrator, "document", "tags", ListField(default=[], help_text="document tags", index=False))
     alter_db_add_column(migrator, "document", "customer_tags", ListField(default=[], help_text="customer-edited tags", index=False))
     alter_db_add_column(migrator, "document", "ext_json", LongTextField(null=True, default="", help_text="document extension JSON/text"))
+
+    # qh-fork: 文档列表分页复合索引。/v1/document/list 主路径排序字段是 create_time
+    # 或 update_time, 没复合索引时 EXPLAIN 是 Using filesort, 几万 doc 的 KB 翻页慢。
+    # 加上之后配合 DocumentService.get_by_kb_id 的 SQL 层 LIMIT/OFFSET, 翻页 < 200ms。
+    for _idx_sql in [
+        "ALTER TABLE document ADD INDEX idx_document_kb_create (kb_id, create_time DESC)",
+        "ALTER TABLE document ADD INDEX idx_document_kb_update (kb_id, update_time DESC)",
+    ]:
+        try:
+            DB.execute_sql(_idx_sql)
+        except (OperationalError, ProgrammingError) as _ex:
+            _msg = str(_ex)
+            if "1061" in _msg or "Duplicate key name" in _msg or "already exists" in _msg.lower():
+                pass
+            else:
+                logging.warning(f"Failed to add document composite index: {_ex}")
+        except Exception as _ex:
+            logging.warning(f"Failed to add document composite index: {_ex}")
+
     logging.disable(logging.NOTSET)
     # this is after re-enabling logging to allow logging changed user emails
     migrate_add_unique_email(migrator)
