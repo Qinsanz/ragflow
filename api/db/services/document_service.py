@@ -224,7 +224,7 @@ class DocumentService(CommonService):
             docs = docs.where(fn.JSON_OVERLAPS(_safe_ctags, json.dumps(customer_tags_filter, ensure_ascii=False)))
 
         # has_empty_tags / has_non_empty_tags
-        # 用物化字段 has_user_tags (写 tags 时同步, 老数据走 /v1/admin/refresh_doc_fields 回刷)。
+        # 用物化字段 has_user_tags (写 tags 时同步, 老数据走 /v1/maintenance/refresh_doc_fields 回刷)。
         # 走 (kb_id, has_user_tags) 复合索引, 几万 doc 的 KB 也是毫秒级。
         # 老语义:return_empty_metadata 蕴含 has_empty_tags。两个 has_*_tags 同时 true 退化成不过滤。
         effective_has_empty_tags = has_empty_tags or return_empty_metadata
@@ -559,11 +559,11 @@ class DocumentService(CommonService):
 
         # 量级保护:候选 doc 多时 /kb/update 会阻塞较久(每条 doc 一次 UPDATE SQL)。
         # 当前未 batch 优化,只 log 提示运维监控;真要批量同步建议走
-        # /v1/admin/refresh_doc_fields 异步 reconcile 端点。
+        # /v1/maintenance/refresh_doc_fields 异步 reconcile 端点。
         if len(candidates) > 500:
             logging.warning(
                 f"[sync_parser_config] kb={kb_id} candidates={len(candidates)} > 500; "
-                f"逐条 save 会阻塞 /kb/update 请求线程,建议走 /admin/refresh_doc_fields 异步端点"
+                f"逐条 save 会阻塞 /kb/update 请求线程,建议走 /maintenance/refresh_doc_fields 异步端点"
             )
 
         affected = 0

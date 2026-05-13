@@ -1246,7 +1246,7 @@ def _resolve_tenant_scope(
     }
 
 
-@manager.route("/admin/refresh_doc_fields", methods=["POST"])  # noqa: F821
+@manager.route("/maintenance/refresh_doc_fields", methods=["POST"])  # noqa: F821
 @login_required
 async def refresh_doc_fields():
     """三层数据 reconcile：MySQL → ES → Milvus，**多租户**。
@@ -1439,14 +1439,14 @@ async def refresh_doc_fields():
 # 此接口扫一遍 document 表, 按当前 tags 重算 has_user_tags, 仅在值不一致时 UPDATE。
 #
 # 用法:
-#   POST /api/v1/admin/refresh_doc_fields_has_user_tags
+#   POST /api/v1/maintenance/refresh_doc_fields_has_user_tags
 #   body:
 #     {"kb_id": "xxx"}           - 只刷某个 KB
 #     {"kb_ids": ["x","y"]}      - 刷一批 KB
 #     {}                         - 刷全库 (要求 superuser)
 #     {"dry_run": true}          - 只统计不写
 #     {"batch_size": 1000}       - 分批 SELECT, 默认 2000, 最大 10000
-@manager.route("/admin/refresh_doc_fields_has_user_tags", methods=["POST"])  # noqa: F821
+@manager.route("/maintenance/refresh_doc_fields_has_user_tags", methods=["POST"])  # noqa: F821
 @login_required
 async def refresh_doc_fields_has_user_tags():
     from api.db.db_models import Document

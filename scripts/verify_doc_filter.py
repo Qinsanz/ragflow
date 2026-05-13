@@ -60,7 +60,7 @@ def main():
     base = args.base.rstrip("/")
     list_url    = f"{base}/v1/document/list?kb_id={args.kb_id}&keywords=&page_size=3&page=1"
     filter_url  = f"{base}/v1/document/filter"
-    refresh_url = f"{base}/api/v1/admin/refresh_doc_fields_has_user_tags"
+    refresh_url = f"{base}/api/v1/maintenance/refresh_doc_fields_has_user_tags"
 
     # --- step 0: 可选 refresh ---
     if args.refresh:

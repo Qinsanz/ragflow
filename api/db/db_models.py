@@ -921,7 +921,7 @@ class Document(DataBaseModel):
     # qh-fork: 物化 "tags 里是否有非系统前缀 (dir_/fileId_/auth_) 的用户 tag"。
     # 列表 has_*_tags 筛选直接走这个字段, 避免每次扫 tags JSON。
     # 写 tags 的入口会自动同步 (DocumentService.update_by_id), 老数据走
-    # /v1/admin/refresh_doc_fields 一次性回刷。
+    # /v1/maintenance/refresh_doc_fields 一次性回刷。
     has_user_tags = IntegerField(default=0, help_text="0/1: tags has any user-added (non-system-prefix) tag", index=True)
 
     run = CharField(max_length=1, null=True, help_text="start to run processing or cancel.(1: run it; 2: cancel)", default="0", index=True)
