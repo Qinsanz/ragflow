@@ -728,6 +728,25 @@ class MilvusConnection:
         expr = f'doc_id == "{self._escape_string(doc_id)}"'
         return self._delete_by_expr(tenant_id, expr, f"delete_by_doc_id(doc_id={doc_id})")
 
+    def delete_by_doc_ids(self, tenant_id: str, doc_ids: List[str]) -> int:
+        """Batch delete: 一次 expression 清掉多个 doc 的全部 chunks。
+        用于 chunks-POST 重跑场景: 避免 N 次单删带来的 N 倍 round-trip。
+        """
+        if not doc_ids:
+            return 0
+        if not self._ensure_connected():
+            return 0
+        if not isinstance(tenant_id, str) or len(tenant_id.strip()) == 0:
+            logger.error("Invalid tenant_id parameter")
+            return 0
+        if not isinstance(doc_ids, list):
+            logger.error("Invalid doc_ids parameter")
+            return 0
+
+        formatted_ids = ', '.join(f'"{self._escape_string(d)}"' for d in doc_ids)
+        expr = f'doc_id in [{formatted_ids}]'
+        return self._delete_by_expr(tenant_id, expr, f"delete_by_doc_ids(n={len(doc_ids)})")
+
     def delete_by_chunk_ids(self, tenant_id: str, chunk_ids: List[str]) -> int:
         """Delete chunks by IDs across all tenant collections."""
         if not chunk_ids:
