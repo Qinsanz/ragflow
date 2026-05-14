@@ -1,0 +1,87 @@
+###############################################################################
+# docker-compose-qh-zy.yml
+#
+# 激进性能配置 - 专用于大批量重跑解析任务 (zy = "增压" / 大批量场景)
+# 跑完批量任务后切回 docker-compose-qh.yml (默认稳定版)
+#
+# === 并发拓扑 ===
+#   8 task_executor 进程 × 2 doc/进程 × 8 page/doc = 128 路 OCR 并发
+#   适合自部署 vision OCR 多 GPU LB 后端 (例如 deepseek-ocr2 8 卡部署)
+#
+# === 内存预估 ===
+#   ragflow 容器单独峰值 ~15 GB
+#   叠加同事 OCR 服务 (8 worker × ~30 GB RSS) 约 250 GB
+#   建议物理内存 ≥ 256 GB, 推荐 512 GB
+#
+# === 前置条件 ===
+#   1. swappiness=1 或关 swap, 避免内存吃紧时拖死整机
+#      echo 1 > /proc/sys/vm/swappiness
+#   2. 仓库代码必须包含 VISION_OCR_CONCURRENCY 支持 (pdf_parser.py VisionParser)
+#      验证: grep -c VISION_OCR_CONCURRENCY ../deepdoc/parser/pdf_parser.py  # 应该 >= 1
+#   3. 后端 OCR 服务有多 worker LB, 单 endpoint 受限的场景 (单 vLLM 实例) 不要用
+#
+# === 用法 ===
+#   切换到激进版:
+#     docker compose -f docker-compose-qh.yml down
+#     docker compose -f docker-compose-qh-zy.yml up -d
+#
+#   跑完切回默认版:
+#     docker compose -f docker-compose-qh-zy.yml down
+#     docker compose -f docker-compose-qh.yml up -d
+#
+# === 注意 ===
+#   两份 compose 文件 container_name 都是 docker-ragflow-qh, 互斥, 不能同时起。
+#   挂载路径 ../deepdoc/parser/pdf_parser.py 是相对于本文件所在的 docker/ 目录,
+#   指向仓库源码本身, 不依赖 /backup 等运行时目录。
+###############################################################################
+services:
+  ragflow-qh:
+    container_name: docker-ragflow-qh
+    image: ragflow:qh
+    command:
+      - --enable-adminserver
+      - --workers=8                  # 8 个 task_executor 进程, 对齐后端 GPU 数
+    environment:
+      - VISION_OCR_CONCURRENCY=8     # 单 doc 8 page 并发 OCR (要求新版 pdf_parser.py)
+      - MAX_CONCURRENT_TASKS=2       # 单进程 2 doc 并发, 控制内存峰值
+    ports:
+      - "39080:80"
+      - "39443:443"
+      - "39380:9380"
+      - "39381:9381"
+      - "39382:9382"
+    volumes:
+      - ./ragflow-logs-qh:/ragflow/logs
+      - ./nginx/ragflow.conf:/etc/nginx/conf.d/ragflow.conf
+      - ./nginx/proxy.conf:/etc/nginx/proxy.conf
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
+      - ./entrypoint.sh:/ragflow/entrypoint.sh
+      # 热修 mount: 指向仓库内源码, 改动 git pull 后立刻生效, 无需重打镜像
+      - ../deepdoc/parser/pdf_parser.py:/ragflow/deepdoc/parser/pdf_parser.py
+      - ../api/apps/restful_apis/milvus_sync_api.py:/ragflow/api/apps/restful_apis/milvus_sync_api.py
+    env_file: .env
+    networks:
+      - ragflow
+    restart: unless-stopped
+    # 兜底容器线程上限。podman 默认 pids_limit=2048，本容器内同时跑了
+    # nginx + ragflow_server + task_executor + admin_server + sync_data_source
+    # + Java sidecar，空闲就到 1100+，叠加解析 fan-out 容易撞墙触发
+    # "can't start new thread"。代码层已经修了 figure_parser 的 fan-out
+    # 反模式 + 缩了 THREAD_POOL_MAX_WORKERS，这里再加一档作为安全网。
+    pids_limit: 16384
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
+    dns_opt:
+      - "timeout:2"
+      - "attempts:5"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  ragflow:
+    name: docker_ragflow
+    external: true

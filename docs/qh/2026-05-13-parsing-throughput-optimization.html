@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>RAGFlow 解析吞吐优化与事故复盘 - 2026-05-13</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 980px; margin: 0 auto; padding: 32px; color: #222; line-height: 1.65; background: #fafafa; }
+  h1 { border-bottom: 3px solid #2563eb; padding-bottom: 12px; color: #1e3a8a; }
+  h2 { border-left: 4px solid #2563eb; padding-left: 12px; margin-top: 36px; color: #1e3a8a; }
+  h3 { color: #475569; margin-top: 24px; }
+  .meta { color: #64748b; font-size: 14px; margin-bottom: 24px; }
+  .toc { background: #fff; border: 1px solid #e2e8f0; padding: 16px 24px; border-radius: 6px; margin-bottom: 32px; }
+  .toc ol { margin: 8px 0; padding-left: 24px; }
+  .toc a { color: #2563eb; text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; background: #fff; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 600; }
+  code { background: #f1f5f9; padding: 2px 6px; border-radius: 3px; font-family: "SF Mono", Consolas, monospace; font-size: 0.92em; color: #be185d; }
+  pre { background: #1e293b; color: #e2e8f0; padding: 16px; border-radius: 6px; overflow-x: auto; font-family: "SF Mono", Consolas, monospace; font-size: 13px; line-height: 1.5; }
+  pre code { background: none; padding: 0; color: inherit; }
+  .alert { border-left: 4px solid; padding: 12px 16px; margin: 16px 0; background: #fff; border-radius: 4px; }
+  .alert.warn { border-color: #f59e0b; background: #fffbeb; }
+  .alert.danger { border-color: #ef4444; background: #fef2f2; }
+  .alert.success { border-color: #10b981; background: #ecfdf5; }
+  .alert.info { border-color: #3b82f6; background: #eff6ff; }
+  .alert-title { font-weight: 600; margin-bottom: 4px; }
+  .key { background: #fde68a; padding: 1px 4px; border-radius: 2px; }
+  .diff-add { color: #16a34a; }
+  .diff-del { color: #dc2626; }
+  .num { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .timeline { border-left: 2px solid #cbd5e1; padding-left: 20px; margin-left: 8px; }
+  .timeline-item { margin: 18px 0; position: relative; }
+  .timeline-item::before { content: ""; position: absolute; left: -27px; top: 6px; width: 10px; height: 10px; border-radius: 50%; background: #2563eb; }
+  .timeline-time { color: #64748b; font-size: 13px; font-weight: 600; }
+  hr { border: none; border-top: 1px solid #e2e8f0; margin: 24px 0; }
+  .takeaway { background: linear-gradient(135deg, #eff6ff 0%, #fefce8 100%); border: 1px solid #c7d2fe; padding: 16px 20px; border-radius: 6px; margin: 16px 0; }
+</style>
+</head>
+<body>
+
+<h1>RAGFlow 解析吞吐优化与事故复盘</h1>
+<div class="meta">
+  日期:2026-05-13 &nbsp;|&nbsp;
+  环境:fineserver (8 × NVIDIA L40, 503 GB RAM, 52 核)&nbsp;|&nbsp;
+  背景:全量重新解析 ~39000 doc(向量从 4096 维切到 1024 维)
+</div>
+
+<div class="toc">
+  <strong>目录</strong>
+  <ol>
+    <li><a href="#bg">背景与目标</a></li>
+    <li><a href="#opt">优化三件套</a></li>
+    <li><a href="#incident">事故复盘:OOM 死亡螺旋 + vLLM 后端崩溃</a></li>
+    <li><a href="#fixes">附带 Bug 修复</a></li>
+    <li><a href="#final">最终稳定配置</a></li>
+    <li><a href="#takeaway">经验教训</a></li>
+    <li><a href="#timeline">关键时间线</a></li>
+  </ol>
+</div>
+
+<h2 id="bg">1. 背景与目标</h2>
+
+<p>这台 fineserver 部署了 deepseek-ocr2(8 个 vLLM worker,每张 L40 各 1 个,共 ~352 GB 显存),前端 ragflow 通过 OpenAI 兼容协议调用该 OCR 服务做 PDF 解析。</p>
+
+<p>问题:KB 配的 PDF 解析器是 <code>deepseek-ocr2</code>,但实际跑解析时 <span class="key">只有 1 张 GPU 在工作</span>,其余 7 张 idle(显存被占满但 util=0%)。需要解析的总量是 <span class="num">~39000 个 doc</span>,按当时节奏跑完要 5~7 天。</p>
+
+<p>目标:</p>
+<ul>
+  <li>把后端 8 张 GPU 都吃满</li>
+  <li>整体吞吐从 1× 提升到 ~8×</li>
+  <li>过程中机器稳定不挂</li>
+</ul>
+
+<h2 id="opt">2. 优化三件套</h2>
+
+<p>诊断发现两层串行叠加,加上一个运维脚本,共三件:</p>
+
+<h3>2.1 task_executor 进程数(WS / --workers)</h3>
+
+<div class="alert danger">
+  <div class="alert-title">根因 A</div>
+  <code>docker-compose-qh.yml</code> 的 <code>command</code> 段没传 <code>--workers=N</code>,<code>entrypoint.sh:40</code> 默认 <code>WORKERS=1</code>,只起一个 task_executor 进程。整个 ragflow 同一时刻只在跑 1 个 doc 的 OCR 调用,把 8 worker LB 浪费成单点。
+</div>
+
+<p>注意:<code>.env</code> 里的 <code>WS</code> 变量只在裸机开发的 <code>launch_backend_service.sh</code> 生效,容器内 <code>entrypoint.sh</code> 不读 <code>WS</code>。容器场景必须用 <code>--workers=N</code> 命令行参数。</p>
+
+<p>修复:在 <code>docker-compose-qh.yml</code> 的 <code>command</code> 段加 <code>- --workers=8</code>。</p>
+
+<h3>2.2 VisionParser 单 doc 内 page 串行</h3>
+
+<div class="alert danger">
+  <div class="alert-title">根因 B</div>
+  <code>deepdoc/parser/pdf_parser.py:2028</code> 的 <code>VisionParser.__call__</code> 是一个 <code>for</code> 循环,串行调外部 OCR,一个 doc 内部一次只发 1 个 page 请求。即使后端模型有多 worker LB,客户端不并发,LB 永远命中同一个 worker。
+</div>
+
+<p>修复:加新环境变量 <code>VISION_OCR_CONCURRENCY</code>,默认 <code>1</code> 严格等价原 <code>for</code> 行为;<code>&gt; 1</code> 时启用 <code>ThreadPoolExecutor</code> 并发 N page。</p>
+
+<pre><code># pdf_parser.py:2030+ (新增)
+concurrency = max(1, int(os.environ.get("VISION_OCR_CONCURRENCY", "1")))
+
+if concurrency &lt;= 1:
+    # 原行为: for 循环串行
+    for idx, img_binary in page_jobs:
+        r_idx, text = _process_one(idx, img_binary)
+        ...
+else:
+    # 并发: ThreadPoolExecutor 同时打 N page
+    with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        futures = [ex.submit(_process_one, idx, img) for idx, img in page_jobs]
+        for fut in as_completed(futures):
+            ...
+</code></pre>
+
+<p>结果按 page 号排序回原顺序,保证 <code>all_docs</code> 顺序跟 PDF 页序一致。单 page 失败不影响其他 page(对齐原 <code>text=""</code> 跳过 append 的语义)。</p>
+
+<p>注意行为差异(用户侧基本无感):</p>
+<ul>
+  <li>串行模式进度回调按 page 顺序触发(<code>Processed: N/M</code> 严格递增)</li>
+  <li>并发模式按完成顺序触发,日志里 page 号会乱序闪,但 <code>completed/total</code> 仍单调递增</li>
+</ul>
+
+<h3>2.3 批量触发解析脚本 <code>batch_start_parsing.sh</code></h3>
+
+<p>新增运维脚本 <code>scripts/batch_start_parsing.sh</code>,按批触发 ragflow 文档解析:取 N 个 doc → 调 SDK <code>POST /api/v1/datasets/&lt;kb&gt;/chunks</code> → 轮询 MySQL 直到这批 <code>document.run</code> 都不是 <code>'1'</code>(完成) → 下一批。</p>
+
+<p>关键设计:</p>
+<ul>
+  <li>用 MySQL 轮询而不是 Redis 队列(队列里只能看到待消费 task,被 executor 拿走就不在了)</li>
+  <li>按 <code>create_time ASC</code> 取候选,Ctrl+C 中断后可重入续上</li>
+  <li>支持 <code>--status "0,2,4"</code> 限定候选状态(默认 UNSTART/CANCEL/FAIL)</li>
+  <li>单批等待用 <code>--max-wait</code>(默认 2h)兜底,卡住退出码 2 而不是死循环</li>
+</ul>
+
+<pre><code>bash /backup/batch_start_parsing.sh \
+    --kb-id &lt;KB_ID&gt; --apply -y \
+    --base http://127.0.0.1:39380 \
+    --batch 50 --status 2
+</code></pre>
+
+<h2 id="incident">3. 事故复盘:OOM 死亡螺旋 + vLLM 后端崩溃</h2>
+
+<h3>3.1 事故现场</h3>
+
+<p>三件套全部生效后,首次激进配置启动:</p>
+
+<table>
+  <tr><th>配置项</th><th>值</th><th>派生总并发</th></tr>
+  <tr><td><code>--workers</code></td><td>8</td><td rowspan="3" class="num">8 × 5 × 8 = 320 路 OCR</td></tr>
+  <tr><td><code>MAX_CONCURRENT_TASKS</code></td><td><span class="diff-del">未设(代码默认 5)</span></td></tr>
+  <tr><td><code>VISION_OCR_CONCURRENCY</code></td><td>8</td></tr>
+</table>
+
+<p>启动后:</p>
+<ul>
+  <li>nvidia-smi 8 张 GPU 全部 65~77% util,功耗 180~210W ── 看起来很美</li>
+  <li>几分钟后 SSH 失去响应,前端列表打不开</li>
+  <li>整机僵死,无法 ping 通,需要等待自愈或物理重启</li>
+</ul>
+
+<h3>3.2 死亡螺旋分析</h3>
+
+<div class="alert danger">
+  <div class="alert-title">真凶不是 OOM,是 swap 死亡螺旋</div>
+  <p>503 GB 物理内存看似富余,但峰值压力:</p>
+  <ul>
+    <li>同事 deepseek-ocr2 (8 worker × ~30 GB RSS) ≈ 240 GB</li>
+    <li>ragflow VisionParser 加载整 PDF 到内存 (<code>pdf_parser.py:2009</code>),8 进程 × 5 doc/进程 × 大 PDF 300~1000 MB/doc ≈ 30~80 GB</li>
+    <li>page 并发 base64 + HTTP buffer (320 路 × ~10 MB) ≈ 3 GB</li>
+    <li>ES + MySQL + Milvus + 系统 ≈ 20 GB</li>
+    <li>合计峰值 <span class="key">~300~350 GB</span>,逼近物理上限</li>
+  </ul>
+</div>
+
+<p>挂死的连锁:</p>
+
+<pre><code>内存吃紧
+   ↓
+swappiness=60 默认很积极, 系统主动 swap out 不活跃页面
+   ↓
+swap 是磁盘 IO, 比内存慢 ~1000 倍
+   ↓
+CPU 大量耗在等 swap IO
+   ↓
+连 SSH daemon 都被 swap 出去, 登不进来
+   ↓
+"整机僵死" — 但实际不是真 OOM, 是 swap 死亡螺旋
+</code></pre>
+
+<h3>3.3 副作用:同事的 vLLM 服务也挂了</h3>
+
+<p>恢复后日志里大量出现:</p>
+
+<pre><code>{'detail': '文件处理失败:同步调用异步推理失败:Background loop has errored already.'}
+</code></pre>
+
+<p>这是 vLLM 后端 async event loop 异常的典型信号 ── 进程还在(GPU 显存还占着),但所有 chat completion 请求都返回 500。</p>
+
+<div class="alert warn">
+  <div class="alert-title">根因</div>
+  我们之前 320 路并发把 vLLM 打爆 ── async loop 收到瞬间几百个 chat completion 请求,某个未捕获异常让 loop 进入 errored 状态,后面所有请求 500。唯一恢复办法是<strong>重启 vLLM 服务</strong>。
+</div>
+
+<p>同事重启 deepseek-ocr2 后恢复。</p>
+
+<h3>3.4 修复:两道防线</h3>
+
+<p><strong>防线一(业务层)</strong>:加 <code>MAX_CONCURRENT_TASKS=2</code> 限制单进程同时跑的 doc 数(<code>asyncio.Semaphore</code>),代码默认 5,显式降为 2 后 ragflow 内存峰值从 ~40 GB 降到 ~15 GB,削 <span class="num">2.5</span> 倍。</p>
+
+<p><strong>防线二(系统层)</strong>:</p>
+<pre><code># swappiness 从默认 60 降到 1, 避免内存吃紧时主动 swap
+echo 1 &gt; /proc/sys/vm/swappiness
+echo 'vm.swappiness=1' &gt;&gt; /etc/sysctl.conf
+
+# 关闭 swap, 撞墙直接 OOM kill 单进程, 不会拖死整机
+swapoff -a
+</code></pre>
+
+<p>Linux 默认 swappiness=60 是给桌面用户的(内存不够时 swap 救场)。<strong>生产服务器应该 swappiness=1 或关 swap</strong>(Redis / Elasticsearch / Kubernetes / PostgreSQL 官方都这么推荐)。</p>
+
+<h2 id="fixes">4. 附带 Bug 修复</h2>
+
+<h3>4.1 <code>check_kb_team_permission</code> 参数顺序写反</h3>
+
+<p><code>milvus_sync_api.py:1481</code> 的调用:</p>
+
+<pre><code><span class="diff-del">- check_kb_team_permission(current_user.id, k)</span>
+<span class="diff-add">+ check_kb_team_permission(_kb, current_user.id)</span></code></pre>
+
+<p>函数签名是 <code>(kb, other: str)</code>,第一个参数是 KB 对象,第二个是 user_id。之前传反了,导致非 superuser 用户调 <code>/v1/maintenance/refresh_doc_fields_has_user_tags</code> 带 <code>kb_ids</code> 时崩溃(<code>TypeError: string indices must be integers, not 'str'</code>)。</p>
+
+<h3>4.2 ES <code>Result window is too large</code></h3>
+
+<p>法律法规 KB 有 <span class="num">23916</span> 个 doc,UI 翻页到第 11 页(每页 1000)时:</p>
+
+<pre><code>elasticsearch.BadRequestError(400, 'search_phase_execution_exception',
+  'Result window is too large, from + size must be less than or equal to: [10000] but was [11000]')
+</code></pre>
+
+<p>是 ES 默认 <code>index.max_result_window=10000</code> 限制。<strong>不会丢数据</strong>,只是查询限制。临时修复(动态设置,无需重启 ES):</p>
+
+<pre><code>docker exec ragflow-es curl -s -X PUT \
+  'http://localhost:9200/ragflow_*/_settings' \
+  -H 'Content-Type: application/json' \
+  -u elastic:infini_rag_flow \
+  -d '{"index.max_result_window": 50000}'
+</code></pre>
+
+<p>根治应该改 <code>/v1/document/list</code> 用 <code>search_after</code> / <code>scroll</code>,不用 <code>from + size</code> 翻页,留作 backlog。</p>
+
+<h3>4.3 路由前缀 <code>/admin/refresh_doc_fields</code> → <code>/maintenance/</code></h3>
+
+<p>之前 commit 已修。nginx 有 <code>location ~ ^/api/v1/admin</code> 把 <code>/admin/*</code> 转发到 9381 admin_server,新加的 refresh 接口注册在 9380 主服务,撞前缀导致转发错。改前缀比加 nginx 规则更干净。</p>
+
+<h2 id="final">5. 最终稳定配置</h2>
+
+<p>新建 <code>docker/docker-compose-qh-zy.yml</code>(zy = 增压版),专用于大批量重跑解析。<code>docker-compose-qh.yml</code> 保持默认稳定版不动。</p>
+
+<table>
+  <tr><th>项</th><th>默认 (qh.yml)</th><th>降配测试版</th><th>跑挂的版本</th><th>当前生效 (qh-zy.yml)</th></tr>
+  <tr><td><code>--workers</code></td><td>1(默认)</td><td>4</td><td>8</td><td><strong>8</strong></td></tr>
+  <tr><td><code>MAX_CONCURRENT_TASKS</code></td><td>5(代码默认)</td><td>2</td><td><span class="diff-del">未设(=5)</span></td><td><strong>2</strong></td></tr>
+  <tr><td><code>VISION_OCR_CONCURRENCY</code></td><td>1(默认 for)</td><td>4</td><td>8</td><td><strong>8</strong></td></tr>
+  <tr><td>总并发 OCR 路</td><td class="num">1 × 5 × 1 = 5</td><td class="num">4 × 2 × 4 = 32</td><td class="num diff-del">8 × 5 × 8 = 320</td><td class="num diff-add">8 × 2 × 8 = 128</td></tr>
+  <tr><td>ragflow 内存峰值</td><td>~5 GB</td><td>~10 GB</td><td>~40+ GB</td><td>~15~20 GB</td></tr>
+  <tr><td>GPU 利用率(8 卡)</td><td>1 张满</td><td>~50% 平均</td><td>~65% 平均</td><td>~70% 平均</td></tr>
+  <tr><td>swap / swappiness</td><td>默认</td><td>=1 + 关闭</td><td>默认 60</td><td>=1 + 关闭</td></tr>
+  <tr><td>预估跑完 39000 doc</td><td>~7 天</td><td>~2 天</td><td>(挂)</td><td><strong>~12 小时</strong></td></tr>
+</table>
+
+<div class="alert success">
+  <div class="alert-title">核心 takeaway</div>
+  跑挂版与当前 zy.yml 的关键差异是 <code>MAX_CONCURRENT_TASKS</code>:从默认 5 降到显式 2,内存峰值削 2.5 倍。叠加 swap 关闭兜底,即使峰值撞墙也是单进程 OOM,不会再拖死整机。
+</div>
+
+<h3>5.1 切换流程</h3>
+
+<pre><code># 平时(用户访问、日常运维)
+docker compose -f docker-compose-qh.yml up -d
+
+# 需要大批量重跑解析时切换到增压版
+docker compose -f docker-compose-qh.yml down
+docker compose -f docker-compose-qh-zy.yml up -d
+
+# 批量任务跑完切回默认
+docker compose -f docker-compose-qh-zy.yml down
+docker compose -f docker-compose-qh.yml up -d
+</code></pre>
+
+<h3>5.2 监控警戒线(扔后台跑时盯这几个就够)</h3>
+
+<table>
+  <tr><th>指标</th><th>查看命令</th><th>安全</th><th>警戒</th></tr>
+  <tr><td>整机 Mem used</td><td><code>free -h</code></td><td>&lt; 350 GB</td><td><strong>&gt; 400 GB</strong></td></tr>
+  <tr><td>Swap used</td><td><code>free -h</code></td><td>0</td><td><strong>任何 &gt; 0</strong></td></tr>
+  <tr><td>ragflow-qh 容器 MEM</td><td><code>docker stats</code></td><td>40~60 GB</td><td><strong>&gt; 100 GB</strong></td></tr>
+  <tr><td>dmesg OOM 记录</td><td><code>dmesg -T | grep -i oom</code></td><td>无</td><td><strong>有任何 kill</strong></td></tr>
+</table>
+
+<h2 id="takeaway">6. 经验教训</h2>
+
+<ol>
+  <li><strong>系统调优同样关键</strong>:业务层并发再小心,Ubuntu 默认 <code>swappiness=60</code> 是给桌面用户的,生产服务器必须改成 1 或关 swap。这一项让"撞墙"从"整机僵死"变成"单进程 OOM",可用性差天差地远。</li>
+
+  <li><strong>资源密集型服务要算内存账</strong>:VisionParser 把整 PDF 一次性加载到内存(<code>pdf_parser.py:2009</code>)是单 doc 几十~几百 MB 的开销,叠加 N 个并发 doc × M 个 worker 进程,峰值很容易爆。后续治本方案是改 VisionParser 用 generator 流式处理 page,内存常驻 1 page ≈ 3 MB(vs 整 PDF 500 MB+)。</li>
+
+  <li><strong>多 GPU 客户端必须并发请求</strong>:后端有 N 个 GPU worker 做 LB 但客户端串行,等于浪费 N-1 张卡。"投入 N 张 GPU"和"实际用上 N 张 GPU"是两件事。</li>
+
+  <li><strong>给批量任务留运维口</strong>:<code>batch_start_parsing.sh</code> 这种"按批触发 + 轮询完成"的脚本,让大批量任务可控、可中断、可重入。比直接在 UI 上"全选 + 启动"安全得多。</li>
+
+  <li><strong>事故链分析要看末端</strong>:这次 ragflow OOM 把同事的 vLLM 服务也带挂了(<code>Background loop has errored already</code>)。共享 GPU 服务器上,自己服务的过载可能引发邻居服务雪崩,做压力测试要考虑共生服务。</li>
+
+  <li><strong>分级配置文件</strong>:稳定版 <code>qh.yml</code> 不动,激进版 <code>qh-zy.yml</code> 专门用于大批量重跑,跑完切回。比"运维直接 sed 改默认 yml"更可追溯、更安全。</li>
+</ol>
+
+<h2 id="timeline">7. 关键时间线(2026-05-13)</h2>
+
+<div class="timeline">
+
+  <div class="timeline-item">
+    <div class="timeline-time">上午 ~ 中午</div>
+    <strong>路由修复</strong>:把 <code>/admin/refresh_doc_fields*</code> 改成 <code>/maintenance/refresh_doc_fields*</code>,避开 nginx <code>/admin</code> 前缀冲突。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">14:30</div>
+    <strong>Milvus 重建</strong>:调 <code>POST /v1/maintenance/refresh_doc_fields</code> 带 <code>rebuild_milvus=true</code>,drop d4096 + d1024 两个 collection,准备用 1024 维新 embedding 重建。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">15:00 ~ 15:50</div>
+    <strong>发现单 GPU 跑解析</strong>:nvidia-smi 只有 GPU 5 在跑。诊断出根因 A(<code>WS=1</code> 默认)和根因 B(<code>VisionParser</code> 串行 for)。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">16:00 ~ 16:30</div>
+    <strong>开发 page 并发 patch</strong>:<code>pdf_parser.py</code> 加 <code>VISION_OCR_CONCURRENCY</code> env;创建 <code>batch_start_parsing.sh</code> 脚本。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">16:40</div>
+    <strong>首次激进配置启动</strong>:<code>WS=8</code> + <code>VISION_OCR_CONCURRENCY=8</code>,<code>MAX_CONCURRENT_TASKS</code> 未设(=5),总 320 路并发。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">17:00 左右</div>
+    <strong>事故:整机僵死</strong>。SSH 不响应,被迫等待自愈 / 物理重启。同事的 vLLM 也被打挂(<code>Background loop has errored already</code>)。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">17:10</div>
+    <strong>恢复 + 降配</strong>:swappiness=1,swapoff -a,降到 <code>WS=4 + MCT=2 + VISION_OCR=4 = 32 路</code>。同事重启 vLLM。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">17:30 ~ 18:30</div>
+    <strong>降配版稳跑</strong>验证,内存稳在 ~30 GB。但吞吐慢,预估 2 天才能跑完 39000 doc。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">18:40</div>
+    <strong>意识到向量维度问题</strong>:之前 done 的 ~16000 doc 是 4096 维(旧 embedding),Milvus drop 后只接受 1024 维,这些 done doc 实际没用。需要全量重跑(包括 done)。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">19:00</div>
+    <strong>切换到 zy.yml 激进版</strong>:<code>WS=8 + MCT=2 + VISION_OCR=8 = 128 路</code>,内存峰值预估 15~20 GB,远低于跑挂版的 40+ GB。SQL 把所有 doc(包括 done)改 cancel,启动全量 batch_start_parsing.sh。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">19:10</div>
+    <strong>稳态运行</strong>:Mem used 120 GB,Swap=0,ragflow-qh 33 GB,GPU 8 张均匀 50~70% util。扔后台过夜。
+  </div>
+
+  <div class="timeline-item">
+    <div class="timeline-time">预计 次日 7:00 前后</div>
+    <strong>~39000 doc 全部跑完</strong>,Milvus 重建为 1024 维。
+  </div>
+
+</div>
+
+<hr>
+
+<div class="takeaway">
+<strong>本次优化最终交付物</strong>:
+<ul>
+  <li>代码:<code>deepdoc/parser/pdf_parser.py</code>(VisionParser 加 <code>VISION_OCR_CONCURRENCY</code> 支持)</li>
+  <li>代码:<code>api/apps/restful_apis/milvus_sync_api.py</code>(<code>check_kb_team_permission</code> 参数顺序修复)</li>
+  <li>配置:<code>docker/docker-compose-qh-zy.yml</code>(激进版 compose,专用大批量重跑)</li>
+  <li>运维脚本:<code>scripts/batch_start_parsing.sh</code>(按批触发 + 轮询完成)</li>
+  <li>文档:<code>docs/qh/2026-03-17-custom-build-deploy.md</code> 追加 task_executor 并发数 / 多卡 OCR 调优章节</li>
+  <li>本报告:<code>docs/qh/2026-05-13-parsing-throughput-optimization.html</code></li>
+</ul>
+
+<strong>系统级配置(运维 checklist)</strong>:
+<ul>
+  <li><code>vm.swappiness=1</code>(写入 <code>/etc/sysctl.conf</code>,重启持久)</li>
+  <li>ES <code>index.max_result_window=50000</code>(对所有 <code>ragflow_*</code> 索引)</li>
+  <li><code>swapoff -a</code>(可选,加在 <code>/etc/fstab</code> 注释 swap 行可重启持久)</li>
+</ul>
+</div>
+
+</body>
+</html>

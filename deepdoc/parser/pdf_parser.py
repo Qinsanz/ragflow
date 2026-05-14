@@ -2023,28 +2023,76 @@ class VisionParser(RAGFlowPdfParser):
         start_page = max(0, from_page)
         end_page = min(to_page, total_pdf_pages)
 
+        from rag.app.picture import vision_llm_chunk as picture_vision_llm_chunk
+
+        # qh-fork: 单 doc 内 page 级并发开关 (env VISION_OCR_CONCURRENCY)。
+        # 默认 1 → 走原 for 串行, 行为对所有 vision OCR 调用方完全兼容。
+        # > 1 时启用 ThreadPoolExecutor 同时打 N page; 适合自部署 vision OCR
+        # 多 worker LB (例如本地多 GPU 部署 deepseek-ocr), 一发并发请求散到不同 worker。
+        # SaaS API (OpenAI / Anthropic / Qwen-VL) 有 RPM/TPM 限速, 不要 > 1 否则会 429。
+        try:
+            concurrency = max(1, int(os.environ.get("VISION_OCR_CONCURRENCY", "1")))
+        except (TypeError, ValueError):
+            concurrency = 1
+
+        page_images = self.page_images or []
+        total_imgs = len(page_images)
+
+        def _process_one(idx, img_binary):
+            try:
+                text = picture_vision_llm_chunk(
+                    binary=img_binary,
+                    vision_model=self.vision_model,
+                    prompt=vision_llm_describe_prompt(page=idx + 1),
+                    callback=callback,
+                )
+            except Exception as e:
+                # 单 page 失败不影响其他 page; 跟原 for 行为对齐 (原代码 text="" 时跳过 append)
+                logging.warning(f"VisionParser page {idx + 1} failed: {e}")
+                text = ""
+            return idx, text
+
+        # 收集要处理的 page (跳过 out-of-range), 保留原 for 循环的过滤语义
+        page_jobs = [
+            (idx, img_binary)
+            for idx, img_binary in enumerate(page_images)
+            if start_page <= idx < end_page
+        ]
+
+        page_results: list = []
+
+        if concurrency <= 1:
+            # 原行为: 严格串行, 进度回调按 page 顺序 0/M → (M-1)/M
+            for idx, img_binary in page_jobs:
+                r_idx, text = _process_one(idx, img_binary)
+                page_results.append((r_idx, text))
+                if kwargs.get("callback") and total_imgs:
+                    kwargs["callback"](r_idx * 1.0 / total_imgs, f"Processed: {r_idx + 1}/{total_imgs}")
+        else:
+            # 并发: 进度按完成数 (单调递增), 但日志里 page 号会乱序闪
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            completed = 0
+            with ThreadPoolExecutor(max_workers=concurrency) as ex:
+                futures = [ex.submit(_process_one, idx, img) for idx, img in page_jobs]
+                for fut in as_completed(futures):
+                    r_idx, text = fut.result()
+                    page_results.append((r_idx, text))
+                    completed += 1
+                    if kwargs.get("callback") and total_imgs:
+                        kwargs["callback"](
+                            completed * 1.0 / total_imgs,
+                            f"Processed: {completed}/{total_imgs} (concurrent={concurrency}, last page={r_idx + 1})",
+                        )
+
+        # 按 page 顺序排回去, 保证 all_docs 顺序跟 PDF 页序一致 (并发模式很关键)
+        page_results.sort(key=lambda r: r[0])
+
         all_docs = []
-
-        for idx, img_binary in enumerate(self.page_images or []):
-            pdf_page_num = idx  # 0-based
-            if pdf_page_num < start_page or pdf_page_num >= end_page:
+        for idx, text in page_results:
+            if not text:
                 continue
-
-            from rag.app.picture import vision_llm_chunk as picture_vision_llm_chunk
-
-            text = picture_vision_llm_chunk(
-                binary=img_binary,
-                vision_model=self.vision_model,
-                prompt=vision_llm_describe_prompt(page=pdf_page_num + 1),
-                callback=callback,
-            )
-
-            if kwargs.get("callback"):
-                kwargs["callback"](idx * 1.0 / len(self.page_images), f"Processed: {idx + 1}/{len(self.page_images)}")
-
-            if text:
-                width, height = self.page_images[idx].size
-                all_docs.append((text, f"@@{pdf_page_num + 1}\t{0.0:.1f}\t{width / zoomin:.1f}\t{0.0:.1f}\t{height / zoomin:.1f}##"))
+            width, height = page_images[idx].size
+            all_docs.append((text, f"@@{idx + 1}\t{0.0:.1f}\t{width / zoomin:.1f}\t{0.0:.1f}\t{height / zoomin:.1f}##"))
         return all_docs, []
 
 

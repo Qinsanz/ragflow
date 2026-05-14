@@ -326,3 +326,96 @@ docker restart docker-ragflow-qh
 上面 `docker run` 起的 `ragflow-minio` 不受 compose 管理。未来如果想把主 MinIO 也纳回 compose（走 `docker-compose-base.yml` 里的 `services.minio`），需要：
 1. `docker stop ragflow-minio && docker rm ragflow-minio`
 2. `cd docker && docker compose -f docker-compose-base.yml up -d minio`（compose 会按 base 配置重建容器，container_name 仍是 `ragflow-minio`，挂的仍是 `${DATA_DIR}/minio`，数据连续）
+
+## task_executor 并发数 / 多卡 OCR 并发调优
+
+### 症状
+- 用 vision-LLM 类 PDF 解析器（`deepseek-ocr2` / 任何 `IMAGE2TEXT` 模型）解析文档,后端模型服务部署了多张 GPU,但 `nvidia-smi` 只有 **一张卡 GPU-Util > 0**,其余几张满显存但 0% util,功耗 ~77W idle
+- 即使页面同时开了多个 doc 解析,实际进度也是慢悠悠（典型 5 秒/页节奏）
+- `docker exec docker-ragflow-qh ps -ef | grep task_executor.py` 只看到 1 个进程,host_id 末尾只有 `_0`
+
+### 根因
+两层串行叠加导致只能用上 1 张卡：
+1. **`docker-compose-qh.yml` 的 `command` 段没传 `--workers=N`**,`entrypoint.sh:40` 默认 `WORKERS=1` → 容器内只起 1 个 `task_executor` 进程 → 整个 ragflow 同一时刻只在跑 1 个 doc 的 OCR 调用
+2. **`VisionParser.__call__`（`deepdoc/parser/pdf_parser.py:2028`）是 `for` 循环串行**调外部 OCR,一个 doc 内部一次只发 1 个 page 请求 → 即使后端模型有 8 worker LB,客户端不并发,LB 永远命中同一个 worker
+3. 注意：`.env` 里的 `WS` 变量只在裸机开发的 `launch_backend_service.sh` 里生效,**容器内 `entrypoint.sh` 不读 `WS`**。容器场景必须用 `--workers=N` 命令行参数
+
+### 调整方案（仅改 `--workers`,治标够用）
+
+适用范围：后端 OCR 模型服务做了多 worker LB（典型部署：每张 GPU 1 个 python worker,各加载完整模型,前面挂个 nginx / vllm 路由）。这种部署只缺"客户端并发请求",WS=N 一开就立刻散开。
+
+**1. 改 `docker-compose-qh.yml`,在 `command` 段加 `--workers=N`**
+
+```yaml
+services:
+  ragflow-qh:
+    container_name: docker-ragflow-qh
+    image: ragflow:qh
+    command:
+      - --enable-adminserver
+      - --workers=8           # 按 OCR 后端 worker 数对齐,通常 = GPU 数
+```
+
+`N` 怎么选：
+- 等于后端模型 worker 数（= 后端 GPU 数）最对齐
+- 太大没用：WS=16 但后端只有 8 worker,多出来的请求在 LB 排队
+- 容器内存吃紧时先 4 起步,看 `docker stats` 余量再加（每个 task_executor 都会加载本地 deepdoc fallback ONNX,几 GB/进程）
+
+**2. 重启容器（注意：milvus / mysql / es / redis / minio 不受影响,它们是独立容器）**
+
+```bash
+cd /data/project/ragflow/docker
+docker compose -f docker-compose-qh.yml down
+docker compose -f docker-compose-qh.yml up -d
+sleep 30
+```
+
+**3. 验证**
+
+```bash
+# 启动日志应该是 "Starting 8 task executor(s)"
+docker logs docker-ragflow-qh 2>&1 | grep -i "task executor" | head
+
+# 8 个进程
+docker exec docker-ragflow-qh ps -ef | grep task_executor.py | grep -v grep | wc -l
+# 应输出 8
+
+# 触发 16+ doc 并发,看 nvidia-smi 是不是 8 张卡都跑起来
+watch -n 2 nvidia-smi
+```
+
+期望：8 张 GPU `GPU-Util` 都在 30~70% 之间,功耗都跳到 130W+。
+
+### 排查：WS=8 起来了,但 nvidia-smi 还是只有 1~2 张卡跑
+
+可能原因（按概率排序）：
+
+1. **当前 RUNNING 的 doc 数 < N**。一个 task_executor 同一时刻只处理一个 doc 的 OCR,不并发不上不来：
+   ```bash
+   docker exec ragflow-mysql mysql -uroot -pinfini_rag_flow -D rag_flow -N -B -e \
+     "SELECT COUNT(*) FROM document WHERE run='1';" 2>/dev/null
+   ```
+   `< N` 就用 `scripts/batch_start_parsing.sh --batch 50` 多发几个 doc
+
+2. **后端 OCR endpoint 配的是单 worker 端口,不是 LB 入口**。
+   ```bash
+   docker exec ragflow-mysql mysql -uroot -pinfini_rag_flow -D rag_flow -N -B -e "
+     SELECT llm_factory, llm_name, api_base
+       FROM tenant_llm
+      WHERE llm_name LIKE '%ocr%';" 2>/dev/null
+   ```
+   `api_base` 如果是某个具体 worker 的端口（比如 `:18001`,`:18002` 这种递增的）,所有 ragflow 请求只会打到这个 worker,需要换成 nginx upstream / 后端 LB 的统一入口
+
+3. **后端 LB 算法是 ip-hash / 长连接复用**。8 个 task_executor 都从 ragflow 容器同一 IP 出来,hash 到同一后端。让后端改用 `least_conn` 或 round-robin
+
+### 治本方案（改代码 page 级并发,暂未做）
+
+`VisionParser.__call__` 里 `for idx, img_binary in enumerate(self.page_images):` 改 `asyncio.gather` 并发 N page,单 doc 内部就能打满 LB。加个 env 开关 `VISION_OCR_CONCURRENCY=8`,默认 1 保持向下兼容。
+
+要做的时候改：
+- `deepdoc/parser/pdf_parser.py:2028` 附近,for 循环改 async
+- `rag/app/picture.py::vision_llm_chunk` 同步改 async 或加 ThreadPoolExecutor
+- 端到端测试不少,优先级让位于业务功能
+
+### 历史背景
+2026-05-13 首次发现并修复。当时单卡 `deepseek-ocr2` 解析 ≈5 秒/页,8 张 L40 中 7 张空闲。加 `--workers=8` 后立刻 4~7 张卡同时被命中,吞吐 4~8 倍提升。
