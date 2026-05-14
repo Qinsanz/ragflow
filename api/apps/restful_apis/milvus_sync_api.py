@@ -1478,7 +1478,7 @@ async def refresh_doc_fields_has_user_tags():
             ok, _kb = KnowledgebaseService.get_by_id(k)
             if not ok:
                 return get_json_result(code=RetCode.NOT_FOUND, message=f"KB {k} not found")
-            if not getattr(current_user, "is_superuser", False) and not check_kb_team_permission(current_user.id, k):
+            if not getattr(current_user, "is_superuser", False) and not check_kb_team_permission(_kb, current_user.id):
                 return get_json_result(code=RetCode.PERMISSION_ERROR, message=f"No permission for KB {k}")
 
     def _do():
