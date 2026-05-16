@@ -425,9 +425,6 @@ async def update_doc(tenant_id, dataset_id, document_id):
                 message="The extension of file can't be changed",
                 code=RetCode.ARGUMENT_ERROR,
             )
-        for d in DocumentService.query(name=req["name"], kb_id=doc.kb_id):
-            if d.name == req["name"]:
-                return get_error_data_result(message="存在重名请修改文件名")
         if not DocumentService.update_by_id(document_id, {"name": req["name"]}):
             return get_error_data_result(message="Database error (Document rename)!")
 
