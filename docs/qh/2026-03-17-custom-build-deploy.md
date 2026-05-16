@@ -419,3 +419,57 @@ watch -n 2 nvidia-smi
 
 ### 历史背景
 2026-05-13 首次发现并修复。当时单卡 `deepseek-ocr2` 解析 ≈5 秒/页,8 张 L40 中 7 张空闲。加 `--workers=8` 后立刻 4~7 张卡同时被命中,吞吐 4~8 倍提升。
+
+---
+
+## 附录: 本机 → 234 免密 SCP 配置 (2026-05-15 配置)
+
+D:\ragflow 仓库改完热更新文件 (api/apps/*.py 之类) 后,直接 scp 到 234 /backup/, 比 b64 切块快 100 倍。
+
+### 一次性配置
+
+1. **本机已有 `~/.ssh/id_ed25519.pub`** (没有就 `ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519`)
+2. **公钥追加到 234 `/root/.ssh/authorized_keys`** (通过 ssh-mcp / 任意已通的连接执行一次):
+   ```bash
+   PUBKEY='<本机 ~/.ssh/id_ed25519.pub 内容>'
+   mkdir -p /root/.ssh && chmod 700 /root/.ssh
+   touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
+   grep -qxF "$PUBKEY" /root/.ssh/authorized_keys || echo "$PUBKEY" >> /root/.ssh/authorized_keys
+   ```
+3. **测试免密通了**:
+   ```bash
+   ssh -o BatchMode=yes root@192.168.0.234 'hostname && date'
+   # 期望: rocky / 当前时间
+   ```
+
+### 日常用法 (上传一个改过的 .py)
+
+```bash
+scp D:/ragflow/api/apps/document_app.py root@192.168.0.234:/backup/document_app.py
+ssh root@192.168.0.234 'md5sum /backup/document_app.py'
+md5sum D:/ragflow/api/apps/document_app.py
+# 两个 md5 一致 → 上传成功
+
+# 让 ro-mount 生效
+ssh root@192.168.0.234 'docker restart docker-ragflow-qh-debug-remote'
+# 注意: SIGTERM 不响应是正常的, 10s 后 SIGKILL 即可
+```
+
+### 容器内文件 ↔ /backup 主机文件 的挂载映射
+
+`/backup/docker-compose-qh-debug-remote.yml` (跟 `qh-zy.yml` 主机映射同步):
+```
+/backup/__init__.py            → /ragflow/api/apps/__init__.py
+/backup/document_app.py        → /ragflow/api/apps/document_app.py
+/backup/kb_app.py              → /ragflow/api/apps/kb_app.py
+/backup/doc.py                 → /ragflow/api/apps/sdk/doc.py
+/backup/task_service.py        → /ragflow/api/db/services/task_service.py
+/backup/pdf_parser.py          → /ragflow/deepdoc/parser/pdf_parser.py
+/backup/milvus_conn.py         → /ragflow/common/doc_store/milvus_conn.py
+/backup/milvus_sync_api.py     → /ragflow/api/apps/restful_apis/milvus_sync_api.py
+```
+
+全 `:ro` 只读, 改了主机文件 → docker restart 容器即可。
+注意 `/backup/service_conf-remote.yaml.template` 是 debug-remote 专用的 template (端口可配版),
+跟生产 qh 的 template 物理上独立, 改这份不影响 39080 生产容器。
+

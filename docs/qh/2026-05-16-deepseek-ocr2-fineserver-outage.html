@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>fineserver OCR 集群宕机事故报告 — 2026-05-16</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 980px; margin: 30px auto; padding: 0 24px; color: #222; line-height: 1.7; }
+  h1 { border-bottom: 3px solid #c0392b; padding-bottom: 8px; color: #c0392b; }
+  h2 { border-bottom: 1px solid #ddd; padding-bottom: 4px; margin-top: 36px; color: #2c3e50; }
+  h3 { color: #34495e; margin-top: 24px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+  th, td { border: 1px solid #ccc; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f4f4f4; font-weight: 600; }
+  tr.crit td { background: #fff5f5; }
+  tr.ok   td { background: #f4fff0; }
+  code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 13px;
+         font-family: Consolas, "Cascadia Code", monospace; }
+  pre  { background: #1e1e1e; color: #e0e0e0; padding: 14px 16px; border-radius: 5px;
+         overflow-x: auto; font-size: 13px; line-height: 1.5; }
+  pre.shell { background: #2d2d2d; }
+  blockquote { border-left: 4px solid #f39c12; background: #fffbe6; margin: 12px 0;
+               padding: 8px 16px; color: #5d4d20; }
+  blockquote.warn { border-color: #c0392b; background: #fdecea; color: #6b1a1a; }
+  blockquote.tip  { border-color: #2980b9; background: #ecf3fb; color: #1c456b; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 12px;
+          font-weight: 600; margin-right: 6px; }
+  .pill.crit { background: #c0392b; color: #fff; }
+  .pill.warn { background: #f39c12; color: #fff; }
+  .pill.info { background: #2980b9; color: #fff; }
+  .pill.done { background: #27ae60; color: #fff; }
+  .toc { background: #fafafa; border: 1px solid #ddd; padding: 12px 18px; border-radius: 4px; }
+  .toc ol { margin: 0; }
+  .meta { color: #777; font-size: 14px; margin-bottom: 24px; }
+</style>
+</head>
+<body>
+
+<h1>fineserver OCR 集群宕机事故报告</h1>
+
+<div class="meta">
+  <strong>日期</strong>: 2026-05-16 &nbsp;|&nbsp;
+  <strong>影响时长</strong>: ~7 小时(06:05 ~ 13:14) &nbsp;|&nbsp;
+  <strong>等级</strong>: <span class="pill crit">P1 整机不可达</span> &nbsp;|&nbsp;
+  <strong>状态</strong>: <span class="pill done">已定位 / 待重启</span>
+</div>
+
+<div class="toc">
+  <strong>目录</strong>
+  <ol>
+    <li><a href="#summary">一句话概要</a></li>
+    <li><a href="#impact">影响范围</a></li>
+    <li><a href="#timeline">时间线</a></li>
+    <li><a href="#rootcause">根因分析(vLLM 看门狗)</a></li>
+    <li><a href="#cascade">因果链:为啥从 3 个 vLLM 死扩散到整机不可达</a></li>
+    <li><a href="#fix-now">立即修复(必做,改完才能重启)</a></li>
+    <li><a href="#fix-long">长期修复(避免重演)</a></li>
+    <li><a href="#sop">重启 SOP(按顺序执行)</a></li>
+    <li><a href="#appendix">附录 A:诊断命令清单</a></li>
+    <li><a href="#appendix-b">附录 B:关键 traceback 留档</a></li>
+  </ol>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="summary">1. 一句话概要</h2>
+
+<p>
+2026-05-16 凌晨 06:05,fineserver 上的 8 个 deepseek-ocr2 vLLM 实例中,
+<strong>3 个(端口 7862/7863/7866 = 实例 2/3/6)被 vLLM 内部看门狗 <code>ENGINE_ITERATION_TIMEOUT_S</code>(默认 60s)杀死</strong>;
+死后 NCCL 在退出时 GIL hang,进程僵化但 GPU 资源不释放;ragflow 那边持续 96 路并发往死掉的端口打,
+加上 <code>[auth-debug]</code> 日志爆炸,最终导致 fineserver 整机资源耗尽 → SSH 断 → 需物理重启。
+</p>
+
+<blockquote class="warn">
+  <strong>这不是 GPU OOM、不是显存爆、不是模型 bug,是 vLLM 设计缺陷</strong>:
+  60 秒的 engine iteration timeout 对 vision OCR 这种大 prompt 工作负载太苛刻,触发后整个 async engine 永久死,无法自愈。
+</blockquote>
+
+<!-- ============================================================ -->
+<h2 id="impact">2. 影响范围</h2>
+
+<table>
+<tr><th>资源</th><th>状态</th></tr>
+<tr class="crit"><td>OCR 实例 0 (端口 7860)</td><td>死(05-14 19:44 起,本次重启前就已死)</td></tr>
+<tr class="crit"><td>OCR 实例 1 (端口 7861)</td><td>死(05-14 19:44 起,本次重启前就已死)</td></tr>
+<tr class="crit"><td>OCR 实例 2 (端口 7862)</td><td>死(05-16 06:05:40 vLLM 看门狗触发)</td></tr>
+<tr class="crit"><td>OCR 实例 3 (端口 7863)</td><td>死(05-16 10:42,同款看门狗)</td></tr>
+<tr class="ok"  ><td>OCR 实例 4 (端口 7864)</td><td>存活</td></tr>
+<tr class="ok"  ><td>OCR 实例 5 (端口 7865)</td><td>存活</td></tr>
+<tr class="crit"><td>OCR 实例 6 (端口 7866)</td><td>死(05-16 07:28,同款看门狗)</td></tr>
+<tr class="ok"  ><td>OCR 实例 7 (端口 7867)</td><td>存活</td></tr>
+<tr class="crit"><td>fineserver 整机</td><td>SSH 不可达 ~7 小时,物理重启恢复</td></tr>
+<tr class="crit"><td>ragflow 解析队列</td><td>大量 doc 进入 RUNNING 卡死状态(progress=-1 锁死)</td></tr>
+<tr class="crit"><td>磁盘空间 (/home)</td><td>单个 OCR log 17~33 GB,8 个累计 ~160 GB(99.93% 是 base64 噪音)</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="timeline">3. 时间线</h2>
+
+<h3>3.1 视觉时间线</h3>
+<svg viewBox="0 0 1000 360" xmlns="http://www.w3.org/2000/svg" style="width:100%; max-width:1000px; height:auto; border:1px solid #eee; border-radius:4px; background:#fff;">
+  <!-- 阶段背景色带 -->
+  <rect x="30"  y="170" width="170" height="36" fill="#d5f5d5" opacity="0.5"/>
+  <rect x="200" y="170" width="170" height="36" fill="#fff3cd" opacity="0.5"/>
+  <rect x="370" y="170" width="530" height="36" fill="#fde2e0" opacity="0.5"/>
+  <rect x="900" y="170" width="80"  height="36" fill="#d4e6f7" opacity="0.5"/>
+
+  <!-- 阶段标签(顶部) -->
+  <text x="115" y="160" font-size="11" font-weight="600" fill="#27ae60" text-anchor="middle">正常运行</text>
+  <text x="285" y="160" font-size="11" font-weight="600" fill="#d68910" text-anchor="middle">高并发酝酿</text>
+  <text x="635" y="160" font-size="11" font-weight="600" fill="#c0392b" text-anchor="middle">级联宕机 (~7 小时)</text>
+  <text x="940" y="160" font-size="11" font-weight="600" fill="#2980b9" text-anchor="middle">恢复</text>
+
+  <!-- 主轴 -->
+  <line x1="30" y1="188" x2="980" y2="188" stroke="#666" stroke-width="2"/>
+
+  <!-- 事件 1: 05-15 20:11 服务启动 -->
+  <circle cx="60" cy="188" r="7" fill="#27ae60" stroke="#fff" stroke-width="2"/>
+  <line x1="60" y1="195" x2="60" y2="220" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="60" y="138" font-size="11" font-weight="600" fill="#222" text-anchor="middle">05-15 20:11</text>
+  <text x="60" y="235" font-size="11" fill="#444" text-anchor="middle">8 个 OCR 实例</text>
+  <text x="60" y="248" font-size="11" fill="#444" text-anchor="middle">全部启动</text>
+
+  <!-- 事件 2: 05-15 夜里 大批量并发 -->
+  <circle cx="180" cy="188" r="7" fill="#f39c12" stroke="#fff" stroke-width="2"/>
+  <line x1="180" y1="195" x2="180" y2="220" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="180" y="138" font-size="11" font-weight="600" fill="#222" text-anchor="middle">05-15 夜里</text>
+  <text x="180" y="235" font-size="11" fill="#444" text-anchor="middle">ragflow 大批量解析</text>
+  <text x="180" y="248" font-size="11" fill="#c0392b" text-anchor="middle" font-weight="600">96 路并发</text>
+
+  <!-- 事件 3: 05-16 06:04:38 -->
+  <circle cx="330" cy="188" r="7" fill="#f39c12" stroke="#fff" stroke-width="2"/>
+  <line x1="330" y1="180" x2="330" y2="105" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="330" y="100" font-size="11" font-weight="600" fill="#222" text-anchor="middle">05-16 06:04:38</text>
+  <text x="330" y="86" font-size="11" fill="#444" text-anchor="middle">实例 2 接到 request</text>
+  <text x="330" y="74" font-size="11" fill="#444" text-anchor="middle">c5824f58</text>
+
+  <!-- 事件 4: 05-16 06:05:39 看门狗触发 (导火索) -->
+  <circle cx="430" cy="188" r="10" fill="#c0392b" stroke="#fff" stroke-width="2"/>
+  <text x="430" y="192" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">⚡</text>
+  <line x1="430" y1="178" x2="430" y2="60" stroke="#c0392b" stroke-dasharray="3,2"/>
+  <rect x="350" y="20" width="160" height="40" fill="#fdecea" stroke="#c0392b" stroke-width="1.5" rx="4"/>
+  <text x="430" y="36" font-size="11" font-weight="700" fill="#c0392b" text-anchor="middle">05-16 06:05:39 ⚡导火索</text>
+  <text x="430" y="50" font-size="11" fill="#c0392b" text-anchor="middle">vLLM 60s 看门狗触发</text>
+
+  <!-- 事件 5: 06:05:40 AsyncEngineDead -->
+  <circle cx="510" cy="188" r="7" fill="#c0392b" stroke="#fff" stroke-width="2"/>
+  <line x1="510" y1="195" x2="510" y2="220" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="510" y="235" font-size="11" font-weight="600" fill="#c0392b" text-anchor="middle">06:05:40</text>
+  <text x="510" y="248" font-size="11" fill="#444" text-anchor="middle">实例 2 engine 永久死</text>
+  <text x="510" y="260" font-size="11" fill="#444" text-anchor="middle">"Background loop errored"</text>
+
+  <!-- 事件 6: 06:44:19 NCCL hang -->
+  <circle cx="600" cy="188" r="7" fill="#c0392b" stroke="#fff" stroke-width="2"/>
+  <line x1="600" y1="180" x2="600" y2="105" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="600" y="100" font-size="11" font-weight="600" fill="#c0392b" text-anchor="middle">06:44:19</text>
+  <text x="600" y="86" font-size="11" fill="#444" text-anchor="middle">NCCL exit GIL hang</text>
+  <text x="600" y="74" font-size="11" fill="#444" text-anchor="middle">GPU 显存锁死</text>
+
+  <!-- 事件 7: 6/3 陆续死 -->
+  <circle cx="690" cy="188" r="7" fill="#c0392b" stroke="#fff" stroke-width="2"/>
+  <circle cx="730" cy="188" r="7" fill="#c0392b" stroke="#fff" stroke-width="2"/>
+  <line x1="710" y1="195" x2="710" y2="220" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="710" y="235" font-size="11" font-weight="600" fill="#c0392b" text-anchor="middle">07:28 / 10:42</text>
+  <text x="710" y="248" font-size="11" fill="#444" text-anchor="middle">实例 6 / 3 同款死亡</text>
+
+  <!-- 事件 8: 中午 整机不可达 -->
+  <circle cx="820" cy="188" r="10" fill="#7b0e0e" stroke="#fff" stroke-width="2"/>
+  <text x="820" y="192" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">!</text>
+  <line x1="820" y1="178" x2="820" y2="60" stroke="#7b0e0e" stroke-dasharray="3,2"/>
+  <rect x="745" y="20" width="150" height="40" fill="#fdd9d4" stroke="#7b0e0e" stroke-width="1.5" rx="4"/>
+  <text x="820" y="36" font-size="11" font-weight="700" fill="#7b0e0e" text-anchor="middle">05-16 ~12:00</text>
+  <text x="820" y="50" font-size="11" fill="#7b0e0e" text-anchor="middle">fineserver SSH 断</text>
+
+  <!-- 事件 9: 13:14 重启恢复 -->
+  <circle cx="940" cy="188" r="7" fill="#2980b9" stroke="#fff" stroke-width="2"/>
+  <line x1="940" y1="195" x2="940" y2="220" stroke="#999" stroke-dasharray="2,2"/>
+  <text x="940" y="235" font-size="11" font-weight="600" fill="#2980b9" text-anchor="middle">13:14</text>
+  <text x="940" y="248" font-size="11" fill="#444" text-anchor="middle">物理重启,排查开始</text>
+
+  <!-- 图例 -->
+  <g transform="translate(30, 310)">
+    <circle cx="0" cy="0" r="5" fill="#27ae60"/>
+    <text x="10" y="4" font-size="11" fill="#444">正常</text>
+    <circle cx="65" cy="0" r="5" fill="#f39c12"/>
+    <text x="75" y="4" font-size="11" fill="#444">告警</text>
+    <circle cx="130" cy="0" r="5" fill="#c0392b"/>
+    <text x="140" y="4" font-size="11" fill="#444">故障</text>
+    <circle cx="195" cy="0" r="7" fill="#c0392b"/>
+    <text x="195" y="4" font-size="13" fill="#fff" text-anchor="middle">⚡</text>
+    <text x="208" y="4" font-size="11" fill="#444">关键节点</text>
+    <circle cx="295" cy="0" r="5" fill="#2980b9"/>
+    <text x="305" y="4" font-size="11" fill="#444">恢复</text>
+  </g>
+</svg>
+
+<h3>3.2 因果放大链:为什么从 1 个 bug 烧到整机</h3>
+<svg viewBox="0 0 1000 460" xmlns="http://www.w3.org/2000/svg" style="width:100%; max-width:1000px; height:auto; border:1px solid #eee; border-radius:4px; background:#fff;">
+  <!-- 顶部:导火索 -->
+  <rect x="350" y="20" width="300" height="60" fill="#fdecea" stroke="#c0392b" stroke-width="2" rx="6"/>
+  <text x="500" y="42" font-size="13" font-weight="700" fill="#c0392b" text-anchor="middle">⚡ 导火索:vLLM ENGINE_ITERATION_TIMEOUT_S = 60s</text>
+  <text x="500" y="62" font-size="11" fill="#6b1a1a" text-anchor="middle">vision OCR 单 step 60s+ 必中,engine 死后无法自愈</text>
+
+  <!-- 向下分叉的 4 个放大器 -->
+  <!-- 连接线 -->
+  <line x1="500" y1="80" x2="500" y2="110" stroke="#999" stroke-width="2"/>
+  <line x1="120" y1="110" x2="880" y2="110" stroke="#999" stroke-width="2"/>
+  <line x1="120" y1="110" x2="120" y2="140" stroke="#999" stroke-width="2"/>
+  <line x1="370" y1="110" x2="370" y2="140" stroke="#999" stroke-width="2"/>
+  <line x1="620" y1="110" x2="620" y2="140" stroke="#999" stroke-width="2"/>
+  <line x1="880" y1="110" x2="880" y2="140" stroke="#999" stroke-width="2"/>
+
+  <!-- 放大器 1: NCCL hang -->
+  <rect x="20" y="140" width="200" height="100" fill="#fef5e7" stroke="#d68910" stroke-width="1.5" rx="5"/>
+  <text x="120" y="162" font-size="12" font-weight="700" fill="#d68910" text-anchor="middle">放大器 1</text>
+  <text x="120" y="180" font-size="11" font-weight="600" fill="#222" text-anchor="middle">NCCL exit GIL hang</text>
+  <text x="120" y="200" font-size="10" fill="#555" text-anchor="middle">3 个 vLLM 进程僵化</text>
+  <text x="120" y="214" font-size="10" fill="#555" text-anchor="middle">135 GB 显存锁死</text>
+  <text x="120" y="228" font-size="10" fill="#555" text-anchor="middle">GPU 调度变慢</text>
+
+  <!-- 放大器 2: log 爆炸 -->
+  <rect x="270" y="140" width="200" height="100" fill="#fef5e7" stroke="#d68910" stroke-width="1.5" rx="5"/>
+  <text x="370" y="162" font-size="12" font-weight="700" fill="#d68910" text-anchor="middle">放大器 2</text>
+  <text x="370" y="180" font-size="11" font-weight="600" fill="#222" text-anchor="middle">日志爆炸</text>
+  <text x="370" y="200" font-size="10" fill="#555" text-anchor="middle">[auth-debug] 打 base64</text>
+  <text x="370" y="214" font-size="10" fill="#555" text-anchor="middle">单文件 17-33 GB</text>
+  <text x="370" y="228" font-size="10" fill="#555" text-anchor="middle">磁盘 IO 持续 100%</text>
+
+  <!-- 放大器 3: ragflow 无熔断 -->
+  <rect x="520" y="140" width="200" height="100" fill="#fef5e7" stroke="#d68910" stroke-width="1.5" rx="5"/>
+  <text x="620" y="162" font-size="12" font-weight="700" fill="#d68910" text-anchor="middle">放大器 3</text>
+  <text x="620" y="180" font-size="11" font-weight="600" fill="#222" text-anchor="middle">ragflow 无熔断</text>
+  <text x="620" y="200" font-size="10" fill="#555" text-anchor="middle">96 路持续打死端口</text>
+  <text x="620" y="214" font-size="10" fill="#555" text-anchor="middle">× SDK 重试 × 页级重试</text>
+  <text x="620" y="228" font-size="10" fill="#555" text-anchor="middle">~324 路无效 TCP 连接</text>
+
+  <!-- 放大器 4: silent_callback 未推 -->
+  <rect x="780" y="140" width="200" height="100" fill="#fef5e7" stroke="#d68910" stroke-width="1.5" rx="5"/>
+  <text x="880" y="162" font-size="12" font-weight="700" fill="#d68910" text-anchor="middle">放大器 4</text>
+  <text x="880" y="180" font-size="11" font-weight="600" fill="#222" text-anchor="middle">silent_callback 未推</text>
+  <text x="880" y="200" font-size="10" fill="#555" text-anchor="middle">OCR 500 → callback(-1)</text>
+  <text x="880" y="214" font-size="10" fill="#555" text-anchor="middle">task.progress 锁死 -1</text>
+  <text x="880" y="228" font-size="10" fill="#555" text-anchor="middle">doc 集体 FAIL 无法恢复</text>
+
+  <!-- 向下汇合到资源耗尽 -->
+  <line x1="120" y1="240" x2="120" y2="280" stroke="#999" stroke-width="2"/>
+  <line x1="370" y1="240" x2="370" y2="280" stroke="#999" stroke-width="2"/>
+  <line x1="620" y1="240" x2="620" y2="280" stroke="#999" stroke-width="2"/>
+  <line x1="880" y1="240" x2="880" y2="280" stroke="#999" stroke-width="2"/>
+  <line x1="120" y1="280" x2="880" y2="280" stroke="#999" stroke-width="2"/>
+  <line x1="500" y1="280" x2="500" y2="310" stroke="#999" stroke-width="2"/>
+
+  <!-- 资源耗尽 -->
+  <rect x="280" y="310" width="440" height="50" fill="#fdd9d4" stroke="#7b0e0e" stroke-width="2" rx="5"/>
+  <text x="500" y="332" font-size="12" font-weight="700" fill="#7b0e0e" text-anchor="middle">系统资源全线告急</text>
+  <text x="500" y="350" font-size="11" fill="#7b0e0e" text-anchor="middle">CPU / 内存 / 文件描述符 / 网络连接 / 磁盘空间</text>
+
+  <line x1="500" y1="360" x2="500" y2="390" stroke="#7b0e0e" stroke-width="2"/>
+  <polygon points="495,388 500,398 505,388" fill="#7b0e0e"/>
+
+  <!-- 最终结果 -->
+  <rect x="280" y="395" width="440" height="50" fill="#7b0e0e" rx="5"/>
+  <text x="500" y="418" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">fineserver SSH 不可达 → 物理重启</text>
+  <text x="500" y="435" font-size="11" fill="#fff" text-anchor="middle">~7 小时业务中断</text>
+</svg>
+
+<blockquote class="tip">
+  <strong>看图说话</strong>:vLLM 看门狗(导火索)单独不足以打瘫整机,关键是 4 个放大器同时存在 — 任何一个修掉都能切断雪崩链。
+  这就是为什么 §6 的立即修复要做 2 件事(看门狗 + 降并发),§7 的长期修复要做 4 件事(对应 4 个放大器各自修)。
+</blockquote>
+
+<h3>3.3 时间线详表</h3>
+
+<table>
+<tr><th>时间</th><th>事件</th></tr>
+<tr><td>05-15 20:11~20:13</td><td>fineserver 上次重启后,8 个 OCR vLLM 实例依次启动完成</td></tr>
+<tr><td>05-15 夜里</td><td>ragflow 大批量解析任务,<code>VISION_OCR_CONCURRENCY=8</code>,
+    总并发 <code>6 workers × 2 MCT × 8 = 96 路</code></td></tr>
+<tr><td>05-16 06:04:38</td><td>实例 2 接到请求 <code>c5824f58-...</code></td></tr>
+<tr class="crit"><td><strong>05-16 06:05:39</strong></td>
+    <td><strong>实例 2 vLLM 看门狗触发</strong>(<code>asyncio_timeout(ENGINE_ITERATION_TIMEOUT_S)</code>,默认 60s)</td></tr>
+<tr class="crit"><td>05-16 06:05:40</td>
+    <td>vLLM 抛 <code>AsyncEngineDeadError</code>,整个 async engine background loop 永久死。
+        后续所有请求返回 500 + <code>"Background loop has errored already"</code></td></tr>
+<tr><td>05-16 06:44:19</td>
+    <td>vLLM 进程尝试 exit 时 NCCL GIL hang:<br>
+        <code>[E516 06:44:19] ProcessGroupNCCL: Could not acquire GIL within 300 ms on exit,
+              possible GIL induced hang</code><br>
+        进程僵化,GPU 显存(~45 GB)不释放,sshd 调度延迟开始拉高</td></tr>
+<tr><td>05-16 06:52</td><td>实例 2 log 停止滚动(进程终于彻底死)</td></tr>
+<tr><td>05-16 07:28</td><td>实例 6 同款死亡</td></tr>
+<tr><td>05-16 10:42</td><td>实例 3 同款死亡</td></tr>
+<tr><td>05-16 中午</td>
+    <td>磁盘 IO 100%(/home 写入 ~100 GB 日志)+ 3 个僵尸 vLLM + ragflow 持续 96 路重试 →
+        fineserver 整机不可达,SSH 断</td></tr>
+<tr><td>05-16 13:14</td><td>物理重启后 SSH 恢复,开始排查</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="rootcause">4. 根因分析:vLLM <code>ENGINE_ITERATION_TIMEOUT_S</code></h2>
+
+<h3>4.1 触发链</h3>
+<ol>
+  <li>vLLM 的 <code>async_llm_engine.run_engine_loop()</code> 用
+      <code>asyncio_timeout(ENGINE_ITERATION_TIMEOUT_S)</code> 包了每一次 engine step</li>
+  <li>该常量默认值 <strong>60 秒</strong>,意思是单次调度+forward pass 必须在 60s 内完成</li>
+  <li>deepseek-ocr2 处理 <code>data:image/jpeg;base64,...</code> 大 prompt 时,8 路并发下单次 step 经常超 60s</li>
+  <li>超时 → <code>asyncio.TimeoutError</code> → 被 vLLM 升级成 <code>AsyncEngineDeadError</code></li>
+  <li><strong>vLLM 没有重试 / 重启 background loop 的机制</strong>,这个 engine 永久死,直到进程重启</li>
+</ol>
+
+<h3>4.2 关键 traceback(实例 2,2026-05-16 06:05:39)</h3>
+<pre>
+ERROR 05-16 06:05:39 [async_llm_engine.py:877] Engine iteration timed out. This should never happen!
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] Engine background task failed
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] Traceback (most recent call last):
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "vllm/engine/async_llm_engine.py", line 857, in run_engine_loop
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     done, _ = await asyncio.wait(
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "asyncio/timeouts.py", line 115, in __aexit__
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     raise TimeoutError from exc_val
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] TimeoutError
+...
+vllm.engine.async_llm_engine.AsyncEngineDeadError:
+  Task finished unexpectedly. This should never happen!
+  Please open an issue on GitHub. See stack trace above for the actual cause.
+</pre>
+
+<h3>4.3 为什么 3 个实例 (2/3/6) 都中招</h3>
+<p>
+不是巧合 — 这是 <strong>系统性 bug</strong>,跟显卡硬件无关:
+</p>
+<ul>
+  <li>实例 2:05-16 06:05:39 触发</li>
+  <li>实例 6:05-16 07:28 触发</li>
+  <li>实例 3:05-16 10:42 触发</li>
+</ul>
+<p>
+ragflow 那边 6 个 task_executor × 2 doc × 8 page = 96 路并发,随机散布到 8 个端口,
+平均每个端口 12 路。同一时刻多个长 prompt 撞同一个实例时,单次 step 排队 + forward 时间就会超 60s。
+统计上看,<strong>任何一个实例都可能被打中</strong>,只是 4/5/7 这次运气好没撞上。</p>
+
+<blockquote class="tip">
+  <strong>佐证</strong>:5-13 17:07:04 上一次 fineserver 重启之前,实例 2/3/6 也是同一秒(<code>17:07:04</code>)同款 <code>Engine iteration timed out</code> 集体崩溃。
+  说明这个 bug 是稳定可复现的,跟具体某一次的 prompt 内容无关。
+</blockquote>
+
+<!-- ============================================================ -->
+<h2 id="cascade">5. 因果链:为啥从 3 个 vLLM 死扩散到整机不可达</h2>
+
+<p>vLLM 看门狗只是导火索,真正把 fineserver 整机干瘫的是这 4 个放大器叠加:</p>
+
+<h3>放大器 1:NCCL GIL hang(vLLM/PyTorch 已知 bug)</h3>
+<p>
+vLLM 进程死后尝试 exit,NCCL <code>ProcessGroupNCCL::~ProcessGroupNCCL()</code> 析构时需要 acquire GIL,
+但业务线程还持有 GIL,300 ms acquire 不到 → NCCL 直接 hang:
+</p>
+<pre>
+[rank0]:[E516 06:44:19.104442388 ProcessGroupNCCL.cpp:1805]
+  [PG ID 1 PG GUID 1 Rank 0] Could not acquire GIL within 300 ms on exit,
+  possible GIL induced hang
+</pre>
+<p>
+后果:<strong>进程僵化,但 ~45 GB GPU 显存不释放,nvidia-smi 还能看到 process 但卡死</strong>。
+直到 <code>kill -9</code> 或机器重启才能清。3 个实例僵化 = 3 张卡的 135 GB 显存被锁,GPU 调度变慢拖累其它进程。
+</p>
+
+<h3>放大器 2:<code>[auth-debug]</code> 日志爆炸</h3>
+<p>OCR wrapper 里有这么一行调试日志:</p>
+<pre>print(f'[auth-debug] body(raw)={request_body}')</pre>
+<p>
+<code>request_body</code> 里嵌着完整的 <code>data:image/jpeg;base64,...</code>,单条 1-5 MB。
+死实例的 wrapper 收到的请求虽然失败,但每次都先打这条 log,导致:
+</p>
+<ul>
+  <li>单个 log 文件膨胀到 <strong>17-33 GB</strong>(99.93% 是 base64 噪音)</li>
+  <li>磁盘 IO 持续 100%,影响所有其它进程读写</li>
+  <li>/home 分区可能撑爆(8 个 log 合计 ~160 GB)</li>
+</ul>
+
+<h3>放大器 3:ragflow 没有熔断</h3>
+<p>
+ragflow 那边的 OCR 客户端用的是 OpenAI Python SDK,默认 2 次自动重试。
+死实例每个请求返回 500,SDK 自动重试 2 次,加上 ragflow 端的页级 retry 3 次:
+</p>
+<ul>
+  <li>96 路并发 × 死实例占 3/8 = 36 路打到死实例</li>
+  <li>每路 × 3 (SDK) × 3 (页级) = 9 次重试</li>
+  <li>共 <strong>~324 路无效 TCP 连接持续打死端口</strong>,每个 60s 后才超时关闭</li>
+</ul>
+<p>
++ 没有"端点健康检查"机制,死了的端点继续接流量。
+</p>
+
+<h3>放大器 4:silent_callback 修复未推到生产</h3>
+<p>
+ragflow 这边 <code>pdf_parser.py</code> 的 <code>_silent_retry_callback</code> 修复(屏蔽 retry 期间的
+<code>prog=-1</code> 上报)只部署到了 <strong>234 的 debug-remote</strong>,fineserver 上的生产 ragflow-qh
+没装。所以 OCR 死掉触发的 500,经过 picture.py 的 <code>callback(-1, str(e))</code>,直接把
+ragflow task.progress 写成 -1 永久锁死,大批 doc 直接 FAIL,无法自动恢复。
+</p>
+
+<h3>叠加效果</h3>
+<p>
+3 个僵尸 vLLM(GPU 锁死) + 100 GB log IO 压满磁盘 + 324 路 ragflow 重试连接 →
+fineserver CPU、内存、文件描述符、网络全线告急 → sshd 调度排不上 → SSH 断 → 必须物理重启。
+</p>
+
+<!-- ============================================================ -->
+<h2 id="fix-now">6. 立即修复(必做,改完才能重启)</h2>
+
+<h3>6.1 <span class="pill crit">P0</span> 加大 vLLM 看门狗(层层兜底)</h3>
+
+<p><strong>设计原则</strong>:vLLM 看门狗是"最后一道防线",必须比上层超时长,这样上层 504 返回时 vLLM 还活着,不会雪崩。</p>
+
+<table>
+<tr><th>层级</th><th>当前</th><th>改为</th><th>用途</th></tr>
+<tr><td>ragflow 页级 retry × 3</td><td>3 次</td><td>保持</td><td>整个 page 失败的最终兜底</td></tr>
+<tr><td>OCR wrapper 推理超时</td><td>600s</td><td>保持</td><td>单次 API 调用超时,返回 504</td></tr>
+<tr><td><code>VLLM_ENGINE_ITERATION_TIMEOUT_S</code></td><td>60s(默认)</td><td><strong>1200s</strong></td><td>vLLM 内部最后兜底,实际<u>基本不应触发</u></td></tr>
+</table>
+
+<blockquote class="tip">
+  <strong>为啥 1200s 而不是 600s</strong>:vLLM 1200s &gt; wrapper 600s,这样 wrapper 超时返回 504 时,vLLM 还活着能继续处理后续请求 — 不会因为一个慢 page 把整个 engine 干死。
+  实际请求只要 2-30s,1200s 是给极端 spike 留余量,不影响正常吞吐。<br>
+  <strong>业内参考</strong>:vision LLM 部署一般把这个值调到 1200-1800s 或直接禁用看门狗,让超时控制在 wrapper 层。
+</blockquote>
+
+<p>给所有 8 个启动脚本注入环境变量:</p>
+<pre class="shell">cd /home/hoo/deepseek-ocr2/DeepSeek-OCR-2/DeepSeek-OCR2-master/DeepSeek-OCR2-vllm/deepseek_ocr2_server
+
+for f in start-786*.sh; do
+  if ! grep -q "VLLM_ENGINE_ITERATION_TIMEOUT_S" "$f"; then
+    sed -i '/^#!/a export VLLM_ENGINE_ITERATION_TIMEOUT_S=1200' "$f"
+    echo "patched: $f"
+  fi
+done
+
+# 验证(期望 8 行, 每行都有 =1200)
+grep -H "VLLM_ENGINE_ITERATION_TIMEOUT_S" start-786*.sh</pre>
+
+<blockquote class="warn">
+  <strong>不要直接 600s</strong>:跟 wrapper 一样的 600s 是临界值,实际 step 600.1s 还是会触发自杀。要拉开档次。
+</blockquote>
+
+<h3>6.2 <span class="pill crit">P0</span> ragflow 降并发</h3>
+<p>
+fineserver 上的 <code>docker-compose-qh-zy.yml</code> 改:
+</p>
+<table>
+<tr><th>参数</th><th>原值</th><th>改为</th><th>新总并发</th></tr>
+<tr><td><code>VISION_OCR_CONCURRENCY</code></td><td>8</td><td><strong>4</strong></td><td rowspan="3">6 × 1 × 4 = <strong>24 路</strong>(原 96)</td></tr>
+<tr><td><code>MAX_CONCURRENT_TASKS</code></td><td>2</td><td><strong>1</strong></td></tr>
+<tr><td><code>--workers</code></td><td>6</td><td>保持 6</td></tr>
+</table>
+<p>降到 24 路后,单实例峰值 ~3 个并发请求,单次 step 时间应该回到 20-30s 区间,远低于 600s 看门狗。</p>
+
+<h3>6.3 <span class="pill warn">P1</span> 清理死实例 + 启动前置检查</h3>
+<pre class="shell"># 确认死实例真的死透
+ps -p $(cat deepseek_ocr2_2_server.pid) || echo "已死"
+ps -p $(cat deepseek_ocr2_3_server.pid) || echo "已死"
+ps -p $(cat deepseek_ocr2_6_server.pid) || echo "已死"
+
+# 死实例的 30 GB 噪声 log 留档备查后清理
+mkdir -p /backup/ocr2_logs_2026-05-16
+mv deepseek_ocr2_{0,1,2,3,6}_server.log /backup/ocr2_logs_2026-05-16/
+
+# 顺便活实例的 log 也 truncate(不重启它们)
+&gt; deepseek_ocr2_4_server.log
+&gt; deepseek_ocr2_5_server.log
+&gt; deepseek_ocr2_7_server.log
+
+# 查磁盘
+df -h /home</pre>
+
+<blockquote class="warn">
+  <strong>注意</strong>:活实例的 log 用 <code>&gt; file</code>(truncate),<strong>不要 <code>rm</code></strong>!
+  rm 后 inode 还被进程引用,空间不会释放,要重启进程才行。
+</blockquote>
+
+<!-- ============================================================ -->
+<h2 id="fix-long">7. 长期修复(避免重演)</h2>
+
+<table>
+<tr><th>问题</th><th>修复</th><th>负责方</th><th>优先级</th></tr>
+<tr><td>vLLM engine 死后不自愈</td>
+    <td>升级 vLLM 到 0.6+(新版本对 AsyncEngineDeadError 有自动重启 background loop 的机制),
+        或在 wrapper 层加监控,检测到 <code>AsyncEngineDeadError</code> 主动 <code>os.execv()</code> 重启进程</td>
+    <td>OCR 服务方</td>
+    <td><span class="pill warn">P1</span></td></tr>
+<tr><td><code>[auth-debug]</code> 打 base64</td>
+    <td><strong>跟改超时一起做(同一次重启窗口)</strong>:OCR wrapper 改成截断 image_url 后再 log(参考样例代码 ↓);
+        或直接注释掉这行,生产环境只保留 WARN+。
+        本次事故 99.93% 的磁盘消耗都是这个 base64 噪音</td>
+    <td>OCR 服务方</td>
+    <td><span class="pill crit">P0</span></td></tr>
+<tr><td>无 logrotate</td>
+    <td>配 <code>/etc/logrotate.d/deepseek_ocr2</code>,单文件 500MB 切,保留 7 天,
+        <code>copytruncate</code> 模式(不需要重启服务)</td>
+    <td>运维</td>
+    <td><span class="pill warn">P1</span></td></tr>
+<tr><td>NCCL exit GIL hang</td>
+    <td>下次死实例直接 <code>kill -9</code>,别等正常 exit。
+        长期看是 vLLM/PyTorch 的已知 bug,升级 PyTorch 2.4+ 有改善</td>
+    <td>运维</td>
+    <td><span class="pill info">P2</span></td></tr>
+<tr><td>ragflow 没熔断(<strong>本次根本性短板</strong>)</td>
+    <td>需要 3 层熔断设计,详见 §7.1。光做 per-doc fail-fast 不够 — 队列里 100 个 doc 挨个失败 = 300 次重试打死 OCR 集群</td>
+    <td>OCR + ragflow</td>
+    <td><span class="pill crit">P0</span></td></tr>
+<tr><td>silent_callback 修复没推生产</td>
+    <td>把 <code>D:\ragflow\deepdoc\parser\pdf_parser.py</code> scp 到 fineserver <code>/backup/</code>,
+        compose 加 ro-mount 行,<code>docker compose up -d --force-recreate</code>。
+        关联文档:<code>docs/qh/2026-05-15-session-log.md</code> §7.6</td>
+    <td>ragflow 侧</td>
+    <td><span class="pill crit">P0</span></td></tr>
+<tr><td>无监控告警</td>
+    <td>简易方案:cron 每分钟跑 <code>ss -lntp | grep -c ':786[0-7]'</code>,
+        != 8 报警(发钉钉/邮件)。再加个 <code>df -h /home</code> &gt; 80% 报警</td>
+    <td>运维</td>
+    <td><span class="pill warn">P1</span></td></tr>
+</table>
+
+<h3 id="circuit-breaker">7.1 ragflow 熔断设计(3 层,避免再次烧穿)</h3>
+
+<blockquote class="warn">
+  <strong>反直觉的关键</strong>:per-doc fail-fast(失败标 FAIL)<u>不能</u>救服务器。
+  假设队列 100 个 doc + OCR 集群病了:每个 doc 重试 3 次 = 300 次无效请求打死端点,
+  6 个 task_executor 占着茅坑,光把 OCR 集群往死里踩。
+  <strong>数据状态正确 ≠ 系统健康</strong>,必须从源头停止派发新请求。
+</blockquote>
+
+<table>
+<tr><th>层</th><th>触发</th><th>动作</th><th>对 doc 状态</th></tr>
+<tr>
+  <td><strong>端点级</strong><br>circuit breaker</td>
+  <td>单端点 1 分钟内失败率 &gt; 50%</td>
+  <td>从轮询里摘掉,60s 后探活 1 次再决定</td>
+  <td>不影响,会自动 fallback 到其它健康端点</td>
+</tr>
+<tr>
+  <td><strong>集群级</strong><br>queue pause</td>
+  <td>所有端点都不健康</td>
+  <td>暂停整个 OCR 队列调度</td>
+  <td><strong>保持 PENDING</strong>,不标 FAIL,5 分钟后自动重试</td>
+</tr>
+<tr>
+  <td><strong>文档级</strong><br>doc fail-fast</td>
+  <td>单 doc 因 OCR 失败 ≥ 3 次</td>
+  <td>标 FAIL,<code>reason=ocr_cluster_unhealthy</code></td>
+  <td><strong>FAIL,不自动重试</strong>,运维手动恢复后重派</td>
+</tr>
+</table>
+
+<h4>方案对比图</h4>
+<svg viewBox="0 0 1000 520" xmlns="http://www.w3.org/2000/svg" style="width:100%; max-width:1000px; height:auto; border:1px solid #eee; border-radius:4px; background:#fff;">
+  <!-- 顶部标题 -->
+  <text x="245" y="24" font-size="13" font-weight="700" fill="#c0392b" text-anchor="middle">❌ 现状:无熔断</text>
+  <text x="755" y="24" font-size="13" font-weight="700" fill="#27ae60" text-anchor="middle">✅ 改后:3 层熔断</text>
+
+  <!-- 分隔线 -->
+  <line x1="500" y1="10" x2="500" y2="510" stroke="#ddd" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <!-- ===== 左侧:现状 ===== -->
+  <rect x="60" y="40" width="380" height="50" fill="#fff" stroke="#999" rx="4"/>
+  <text x="250" y="60" font-size="12" font-weight="600" fill="#222" text-anchor="middle">队列: 100 个待解析 doc</text>
+  <text x="250" y="78" font-size="11" fill="#555" text-anchor="middle">OCR 集群:实例 2/3/6 已死</text>
+
+  <line x1="250" y1="90" x2="250" y2="110" stroke="#999" stroke-width="1.5"/>
+  <polygon points="246,108 250,118 254,108" fill="#999"/>
+
+  <rect x="60" y="118" width="380" height="50" fill="#fffaf3" stroke="#d68910" rx="4"/>
+  <text x="250" y="138" font-size="12" font-weight="600" fill="#d68910" text-anchor="middle">task_executor 闷头派发</text>
+  <text x="250" y="156" font-size="11" fill="#555" text-anchor="middle">不知道端点死没死,继续轮询所有 8 个</text>
+
+  <line x1="250" y1="168" x2="250" y2="188" stroke="#999" stroke-width="1.5"/>
+  <polygon points="246,186 250,196 254,186" fill="#999"/>
+
+  <rect x="60" y="196" width="380" height="70" fill="#fdecea" stroke="#c0392b" rx="4"/>
+  <text x="250" y="216" font-size="12" font-weight="600" fill="#c0392b" text-anchor="middle">每个 doc:3 次 SDK 重试,每次 60s 超时</text>
+  <text x="250" y="234" font-size="11" fill="#6b1a1a" text-anchor="middle">96 路并发 × 3/8 死端点 = 36 路无效</text>
+  <text x="250" y="252" font-size="11" fill="#6b1a1a" text-anchor="middle">× 3 重试 × 60s = 6480 秒无效占用</text>
+
+  <line x1="250" y1="266" x2="250" y2="286" stroke="#c0392b" stroke-width="1.5"/>
+  <polygon points="246,284 250,294 254,284" fill="#c0392b"/>
+
+  <rect x="60" y="294" width="380" height="50" fill="#fdd9d4" stroke="#7b0e0e" rx="4"/>
+  <text x="250" y="314" font-size="12" font-weight="700" fill="#7b0e0e" text-anchor="middle">OCR 端点被持续打死,无法恢复</text>
+  <text x="250" y="332" font-size="11" fill="#7b0e0e" text-anchor="middle">磁盘 IO 满 + TCP 连接数爆 + GPU 锁</text>
+
+  <line x1="250" y1="344" x2="250" y2="364" stroke="#7b0e0e" stroke-width="2"/>
+  <polygon points="244,362 250,374 256,362" fill="#7b0e0e"/>
+
+  <rect x="60" y="372" width="380" height="50" fill="#7b0e0e" rx="4"/>
+  <text x="250" y="392" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">💀 fineserver 整机不可达</text>
+  <text x="250" y="410" font-size="11" fill="#fff" text-anchor="middle">物理重启,业务中断 ~7 小时</text>
+
+  <rect x="60" y="450" width="380" height="50" fill="#fff5f5" stroke="#c0392b" stroke-dasharray="3,3" rx="4"/>
+  <text x="250" y="470" font-size="11" font-weight="600" fill="#c0392b" text-anchor="middle">⚠ 即便加 per-doc fail-fast</text>
+  <text x="250" y="486" font-size="11" fill="#6b1a1a" text-anchor="middle">100 doc × 3 重试 = 300 次还是会打死端点</text>
+
+  <!-- ===== 右侧:改后 ===== -->
+  <rect x="560" y="40" width="380" height="50" fill="#fff" stroke="#999" rx="4"/>
+  <text x="750" y="60" font-size="12" font-weight="600" fill="#222" text-anchor="middle">队列: 100 个待解析 doc</text>
+  <text x="750" y="78" font-size="11" fill="#555" text-anchor="middle">OCR 集群:实例 2/3/6 已死</text>
+
+  <line x1="750" y1="90" x2="750" y2="110" stroke="#999" stroke-width="1.5"/>
+  <polygon points="746,108 750,118 754,108" fill="#999"/>
+
+  <!-- cron 探活 -->
+  <rect x="560" y="118" width="180" height="60" fill="#e8f5e9" stroke="#27ae60" rx="4"/>
+  <text x="650" y="135" font-size="11" font-weight="700" fill="#27ae60" text-anchor="middle">cron 探活 (1/min)</text>
+  <text x="650" y="153" font-size="10" fill="#444" text-anchor="middle">curl 8 端点 /health</text>
+  <text x="650" y="167" font-size="10" fill="#444" text-anchor="middle">健康数 &lt; 3?</text>
+
+  <!-- redis key -->
+  <rect x="760" y="118" width="180" height="60" fill="#fff3e0" stroke="#f39c12" rx="4"/>
+  <text x="850" y="135" font-size="11" font-weight="700" fill="#d68910" text-anchor="middle">redis 写入</text>
+  <text x="850" y="153" font-size="10" fill="#444" text-anchor="middle">SET ocr_paused=1</text>
+  <text x="850" y="167" font-size="10" fill="#444" text-anchor="middle">EX 300 (TTL 5 分钟)</text>
+
+  <!-- 箭头 cron → redis -->
+  <line x1="740" y1="148" x2="755" y2="148" stroke="#666" stroke-width="1.5"/>
+  <polygon points="753,144 763,148 753,152" fill="#666"/>
+
+  <!-- 箭头 redis ↓ -->
+  <line x1="850" y1="178" x2="850" y2="200" stroke="#666" stroke-width="1.5"/>
+  <line x1="850" y1="200" x2="750" y2="200" stroke="#666" stroke-width="1.5"/>
+  <line x1="750" y1="200" x2="750" y2="220" stroke="#666" stroke-width="1.5"/>
+  <polygon points="746,218 750,228 754,218" fill="#666"/>
+
+  <!-- ragflow worker check -->
+  <rect x="560" y="228" width="380" height="60" fill="#fff" stroke="#999" rx="4"/>
+  <text x="750" y="245" font-size="12" font-weight="600" fill="#222" text-anchor="middle">ragflow worker 主循环</text>
+  <text x="750" y="262" font-size="11" fill="#555" text-anchor="middle">if REDIS.get(ocr_paused):</text>
+  <text x="750" y="276" font-size="11" fill="#555" text-anchor="middle">sleep 30s; continue</text>
+
+  <line x1="750" y1="288" x2="750" y2="308" stroke="#666" stroke-width="1.5"/>
+  <polygon points="746,306 750,316 754,306" fill="#666"/>
+
+  <rect x="560" y="316" width="380" height="60" fill="#e8f5e9" stroke="#27ae60" rx="4"/>
+  <text x="750" y="333" font-size="12" font-weight="700" fill="#27ae60" text-anchor="middle">✓ doc 保持 PENDING(不标 FAIL)</text>
+  <text x="750" y="351" font-size="11" fill="#444" text-anchor="middle">task_executor 静默等待,不打 OCR</text>
+  <text x="750" y="365" font-size="11" fill="#444" text-anchor="middle">磁盘 IO / GPU / 网络 全部解压</text>
+
+  <line x1="750" y1="376" x2="750" y2="396" stroke="#27ae60" stroke-width="1.5"/>
+  <polygon points="746,394 750,404 754,394" fill="#27ae60"/>
+
+  <rect x="560" y="404" width="380" height="50" fill="#d5f5d5" stroke="#1e8449" rx="4"/>
+  <text x="750" y="424" font-size="12" font-weight="700" fill="#1e8449" text-anchor="middle">运维修 OCR → cron 发现健康 → DEL key</text>
+  <text x="750" y="442" font-size="11" fill="#1e8449" text-anchor="middle">ragflow 自动恢复处理,doc 续上,无需人工介入</text>
+
+  <rect x="560" y="470" width="380" height="36" fill="#e8f5e9" stroke="#27ae60" stroke-dasharray="3,3" rx="4"/>
+  <text x="750" y="487" font-size="11" font-weight="600" fill="#1e8449" text-anchor="middle">✓ 没人值班也自愈</text>
+  <text x="750" y="499" font-size="10" fill="#444" text-anchor="middle">key 自然 TTL 过期兜底 5 分钟内恢复</text>
+</svg>
+
+<h4>最简实现(先做这个止血,1 天可上线)</h4>
+
+<p>不改大架构,加一个 redis 开关 + 探活 cron 就够阻断雪崩:</p>
+
+<pre class="shell"># 1. fineserver 上加探活 cron(/etc/cron.d/ocr-health-check)
+* * * * * root /usr/local/bin/check_ocr_health.sh
+
+# /usr/local/bin/check_ocr_health.sh
+#!/bin/bash
+HEALTHY=0
+for port in 7860 7861 7862 7863 7864 7865 7866 7867; do
+  code=$(curl -s -o /dev/null -w "%{http_code}" -m 5 \
+          http://localhost:$port/health)
+  [ "$code" = "200" ] &amp;&amp; HEALTHY=$((HEALTHY + 1))
+done
+
+if [ "$HEALTHY" -lt 3 ]; then
+  # 集群不健康, 暂停 ragflow 解析队列 5 分钟
+  redis-cli -h zy.yunds.cn -p 26379 -n 2 SET ragflow:ocr_paused 1 EX 300
+  # 发告警(钉钉/邮件)
+  curl -X POST "$DINGTALK_URL" -d "OCR cluster degraded: $HEALTHY/8 healthy"
+fi
+</pre>
+
+<p>ragflow 这边 <code>rag/svr/task_executor.py</code> 主循环加 3 行:</p>
+
+<pre>def main():
+    while not stop_event.is_set():
+        # === 新增 ===
+        if REDIS_CONN.get("ragflow:ocr_paused"):
+            logging.warning("OCR cluster paused, task_executor sleeping 30s")
+            time.sleep(30)
+            continue
+        # === 新增结束 ===
+        msg = collect()  # 现有逻辑
+        ...</pre>
+
+<p>这样 OCR 一旦集体出问题,1 分钟内整个解析队列暂停,doc 保持 PENDING 状态;OCR 修好后 5 分钟自动续上,运维不用手动捞 doc 重跑。</p>
+
+<h4>更完整的方案(可分阶段做)</h4>
+<ul>
+  <li><strong>P0</strong>: 上面那个 redis 开关 + cron(1 天)</li>
+  <li><strong>P1</strong>: 在 OCR 客户端层做端点级 circuit breaker(参考 <code>pybreaker</code> 库,1 周)</li>
+  <li><strong>P1</strong>: doc 级失败原因细化 — 区分"OCR 集群挂了" vs "doc 内容损坏",前者不算 doc 的责任,后者才真的标 FAIL</li>
+  <li><strong>P2</strong>: 加 admin API <code>POST /admin/ocr/pause</code> 给运维手动开关用</li>
+  <li><strong>P2</strong>: ragflow 集成 prometheus 指标,把 OCR 端点健康 / 队列长度 / 失败率画出来,异常报警(不依赖 cron 探活)</li>
+</ul>
+
+<h3>样例:截断 base64 后再 log</h3>
+<pre>import copy, json
+
+def safe_log_body(body):
+    """日志安全:把 base64 image 截断成长度提示"""
+    b = copy.deepcopy(body)
+    try:
+        for msg in b.get('messages', []):
+            for part in msg.get('content', []):
+                if part.get('type') == 'image_url':
+                    url = part['image_url'].get('url', '')
+                    if url.startswith('data:image/'):
+                        part['image_url']['url'] = f'{url[:50]}...[truncated, len={len(url)}]'
+    except Exception:
+        pass
+    return json.dumps(b, ensure_ascii=False)[:2000]   # 兜底再截 2 KB
+
+# 用法
+print(f'[auth-debug] body={safe_log_body(body)}')</pre>
+
+<!-- ============================================================ -->
+<h2 id="sop">8. 重启 SOP(按顺序执行,不能跳)</h2>
+
+<blockquote class="warn">
+<strong>关键</strong>:<u>必须先改启动脚本 + 降 ragflow 并发,再起死实例</u>。
+否则 ragflow 96 路并发会在 5 分钟内把刚起来的实例再次打挂。
+</blockquote>
+
+<pre class="shell"># === 步骤 0: SSH 进 fineserver ===
+ssh root@fineserver
+
+# === 步骤 1: 改 8 个启动脚本 ===
+cd /home/hoo/deepseek-ocr2/DeepSeek-OCR-2/DeepSeek-OCR2-master/DeepSeek-OCR2-vllm/deepseek_ocr2_server
+for f in start-786*.sh; do
+  if ! grep -q "VLLM_ENGINE_ITERATION_TIMEOUT_S" "$f"; then
+    sed -i '/^#!/a export VLLM_ENGINE_ITERATION_TIMEOUT_S=1200' "$f"
+  fi
+done
+grep -H "VLLM_ENGINE_ITERATION_TIMEOUT_S" start-786*.sh    # 期望 8 行, 每行 =1200
+
+# === 步骤 2: 先停 / 降 ragflow 并发 ===
+# (在 ragflow 容器所在机器,可能就是 fineserver 也可能是 234)
+# 改 docker-compose-qh-zy.yml:
+#   VISION_OCR_CONCURRENCY: 8 → 4
+#   MAX_CONCURRENT_TASKS:   2 → 1
+# 然后:
+docker compose -f /path/to/docker-compose-qh-zy.yml up -d --force-recreate
+
+# === 步骤 3: 备份并清理巨型日志 ===
+mkdir -p /backup/ocr2_logs_2026-05-16
+mv deepseek_ocr2_{0,1,2,3,6}_server.log /backup/ocr2_logs_2026-05-16/ 2&gt;/dev/null
+&gt; deepseek_ocr2_4_server.log
+&gt; deepseek_ocr2_5_server.log
+&gt; deepseek_ocr2_7_server.log
+
+# === 步骤 4: 起 5 个死实例(0/1/2/3/6),一台一台起 ===
+for p in 0 1 2 3 6; do
+  port=$((7860 + p))
+  echo "starting instance $p on port $port..."
+  nohup bash start-${port}-${p}.sh &gt; /tmp/start-${p}.log 2&amp;&gt;1 &amp;
+  sleep 45
+  ss -lntp | grep ":${port}\b" &amp;&amp; echo "  ✓ port $port up" || echo "  ✗ FAILED"
+done
+
+# === 步骤 5: 8 个端口都活 ===
+ss -lntp | grep -E ':786[0-7]\b' | wc -l    # 期望 8
+nvidia-smi                                   # 期望 8 张卡都有 python 进程
+
+# === 步骤 6: 单 doc 试水 ===
+# 在 ragflow UI 上手动选 1 个小 doc 重新解析, 看进度正常 + log 无新 ERROR
+docker logs -f docker-ragflow-qh 2&gt;&amp;1 | grep -E "set_progress|ERROR|Background loop"
+# 期望: 看到 set_progress 进度正常爬升, 没有 "Background loop has errored already"
+
+# === 步骤 7: 没崩 → 放大批量 ===
+# 用 /backup/batch_start_parsing.sh 跑批</pre>
+
+<!-- ============================================================ -->
+<h2 id="appendix">附录 A:诊断命令清单(下次再炸抢救用)</h2>
+
+<pre class="shell"># --- 看 OCR 实例存活 ---
+ls deepseek_ocr2_server/
+for p in 0 1 2 3 4 5 6 7; do
+  pid=$(cat deepseek_ocr2_${p}_server.pid 2&gt;/dev/null)
+  if [ -n "$pid" ] &amp;&amp; kill -0 "$pid" 2&gt;/dev/null; then
+    echo "instance $p (pid=$pid): ALIVE"
+  else
+    echo "instance $p (pid=$pid): DEAD"
+  fi
+done
+ss -lntp | grep -E ':786[0-7]\b'
+
+# --- 看 GPU ---
+nvidia-smi
+nvidia-smi --query-gpu=memory.used,memory.free,utilization.gpu --format=csv
+
+# --- 大 log 快速看根因 ---
+# 不要直接 cat / less, 文件可能 30+ GB
+awk 'length &lt; 1000' deepseek_ocr2_X_server.log &gt; /tmp/clean.log
+grep -n "Background loop has errored already" /tmp/clean.log | head -3
+grep -n -E "Traceback|CUDA|OOM|RuntimeError|Assert|Killed|timed out" /tmp/clean.log | head -10
+
+# --- 看磁盘 ---
+df -h /home
+du -sh deepseek_ocr2_*_server.log | sort -h
+
+# --- 强制清理僵尸 vLLM ---
+for p in 0 1 2 3 6; do
+  pid=$(cat deepseek_ocr2_${p}_server.pid 2&gt;/dev/null)
+  [ -n "$pid" ] &amp;&amp; kill -9 $pid 2&gt;/dev/null
+done
+# 等 GPU 显存释放
+sleep 5
+nvidia-smi</pre>
+
+<!-- ============================================================ -->
+<h2 id="appendix-b">附录 B:关键 traceback 留档</h2>
+
+<h3>实例 2,2026-05-16 06:05:39 ~ 06:05:40(看门狗触发)</h3>
+<pre>INFO 05-16 06:04:38 [async_llm_engine.py:211] Added request c5824f58-b48a-4794-8836-657f251feb38.
+ERROR 05-16 06:05:39 [async_llm_engine.py:877] Engine iteration timed out. This should never happen!
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] Engine background task failed
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] Traceback (most recent call last):
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "vllm/engine/async_llm_engine.py", line 857, in run_engine_loop
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     done, _ = await asyncio.wait(
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "asyncio/tasks.py", line 464, in wait
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     return await _wait(fs, timeout, return_when, loop)
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "asyncio/tasks.py", line 550, in _wait
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     await waiter
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] asyncio.exceptions.CancelledError
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] The above exception was the direct cause of the following exception:
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] Traceback (most recent call last):
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "vllm/engine/async_llm_engine.py", line 58, in _log_task_completion
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     return_value = task.result()
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "vllm/engine/async_llm_engine.py", line 856, in run_engine_loop
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     async with asyncio_timeout(ENGINE_ITERATION_TIMEOUT_S):
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]   File "asyncio/timeouts.py", line 115, in __aexit__
+ERROR 05-16 06:05:40 [async_llm_engine.py:68]     raise TimeoutError from exc_val
+ERROR 05-16 06:05:40 [async_llm_engine.py:68] TimeoutError
+...
+vllm.engine.async_llm_engine.AsyncEngineDeadError:
+  Task finished unexpectedly. This should never happen!
+  Please open an issue on GitHub. See stack trace above for the actual cause.</pre>
+
+<h3>实例 2,2026-05-16 06:44:19(NCCL exit GIL hang)</h3>
+<pre>[rank0]:[E516 06:44:19.104442388 ProcessGroupNCCL.cpp:1805]
+  [PG ID 1 PG GUID 1 Rank 0] Could not acquire GIL within 300 ms on exit,
+  possible GIL induced hang</pre>
+
+<h3>3 个实例同步死亡的旁证(5-13 17:07:04 上一次崩溃)</h3>
+<pre># 实例 2/3/6 都在同一秒撞同一行代码
+deepseek_ocr2_2_server.log: ERROR 05-13 17:07:04 [async_llm_engine.py:877] Engine iteration timed out.
+deepseek_ocr2_3_server.log: ERROR 05-13 17:07:04 [async_llm_engine.py:877] Engine iteration timed out.
+deepseek_ocr2_6_server.log: ERROR 05-13 17:07:04 [async_llm_engine.py:877] Engine iteration timed out.</pre>
+
+<!-- ============================================================ -->
+<hr style="margin-top: 50px;">
+<p style="color:#888; font-size:13px;">
+  报告生成: 2026-05-16 &nbsp;|&nbsp;
+  关联文档:
+  <code>docs/qh/2026-05-14-slow-list-detail-investigation.md</code>,
+  <code>docs/qh/2026-05-14-parse-api-asyncio-progress.md</code>,
+  <code>docs/qh/2026-05-15-session-log.md</code>
+</p>
+
+</body>
+</html>

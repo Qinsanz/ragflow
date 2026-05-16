@@ -51,6 +51,7 @@ from rag.nlp import search, rag_tokenizer
 from rag.utils.milvus_sync import submit_milvus_tag_sync, submit_milvus_ext_sync
 from common import settings
 from common.doc_store.doc_store_base import OrderByExpr
+from api.db.services import bulk_parse_service
 
 
 # ── 自由文本 / 批量接口的护栏常量 ─────────────────────────────────────
@@ -1669,3 +1670,283 @@ async def upload_info():
         return get_json_result(data=FileService.upload_info(current_user.id, file, request.args.get("url")))
     except Exception as e:
         return  server_error_response(e)
+
+
+# ───────────────── qh-fork(2026-05-16): 批量解析编排器 ─────────────────
+# 设计:
+#   - 一键解析指定状态 (PENDING/FAIL/CANCEL) 的 doc, 按 batch_size 分组排队
+#   - 全局只允许 1 个 KB 在跑, 其它 KB 进等待队列
+#   - 实际推进由 task_executor 的 bulk_parse_orchestrator 异步驱动
+#   - 详见 api/db/services/bulk_parse_service.py 文档
+
+
+# qh-fork: 按状态批量拉全 KB doc 时的硬上限 (防内存爆 + UI 进度条不卡)
+MAX_BULK_BY_STATUS = 50000
+
+# /bulk_parse/start 允许的状态值 (PENDING / CANCEL / FAIL — 注意没有 RUNNING/DONE)
+_BULK_VALID_STATUSES = {TaskStatus.UNSTART.value, TaskStatus.CANCEL.value, TaskStatus.FAIL.value}
+
+
+@manager.route("/bulk_parse/preview", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("kb_id")
+async def bulk_parse_preview():
+    """
+    qh-fork(2026-05-16): KB 内文档按 run 状态的真实计数, 给批量解析 Dialog 用。
+
+    body: { kb_id }
+    返回: {
+        counts: {"0": PENDING_n, "1": RUNNING_n, "2": CANCEL_n, "3": DONE_n, "4": FAIL_n}
+    }
+    """
+    req = await get_request_json()
+    kb_id = req["kb_id"]
+    uid = current_user.id
+    try:
+        e, kb = KnowledgebaseService.get_by_id(kb_id)
+        if not e:
+            return get_data_error_result(message="Can't find this dataset!")
+        if not check_kb_team_permission(kb, uid):
+            return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+
+        def _count_sync():
+            from peewee import fn
+            rows = (
+                DocumentService.model
+                .select(DocumentService.model.run, fn.COUNT(DocumentService.model.id).alias("cnt"))
+                .where(DocumentService.model.kb_id == kb_id)
+                .group_by(DocumentService.model.run)
+                .dicts()
+            )
+            return {str(r["run"]): r["cnt"] for r in rows}
+
+        counts = await thread_pool_exec(_count_sync)
+        return get_json_result(data={"counts": counts})
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_parse/start", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("kb_id")
+async def bulk_parse_start():
+    """
+    body 二选一:
+      - { kb_id, statuses: ["0","2","4"], batch_size }   # 推荐: 按状态拉全 KB
+      - { kb_id, doc_ids: [...], batch_size }            # 兼容: 调用方自己给 doc 列表 (≤1000)
+    返回: 完整 job state dict (前端轮询用)
+    """
+    req = await get_request_json()
+    kb_id = req["kb_id"]
+    doc_ids = req.get("doc_ids")
+    statuses = req.get("statuses")
+    batch_size = int(req.get("batch_size", 10))
+    uid = current_user.id
+
+    if not doc_ids and not statuses:
+        return get_data_error_result(message="doc_ids 或 statuses 二选一, 都不传非法")
+    if doc_ids and statuses:
+        return get_data_error_result(message="doc_ids 与 statuses 二选一, 不能同时传")
+
+    try:
+        # KB 级权限先 check
+        e, kb = KnowledgebaseService.get_by_id(kb_id)
+        if not e:
+            return get_data_error_result(message="Can't find this dataset!")
+        if not check_kb_team_permission(kb, uid):
+            return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+
+        eligible_ids = []
+        skipped_running = 0
+        skipped_done = 0
+
+        if statuses:
+            # ── 模式 A: 按状态拉全 KB (推荐, 支持 17000+ doc) ──
+            statuses_set = set(str(s) for s in statuses) & _BULK_VALID_STATUSES
+            if not statuses_set:
+                return get_data_error_result(
+                    message=f"statuses 必须是 PENDING/CANCEL/FAIL 子集, 当前: {statuses}"
+                )
+
+            def _query_by_status_sync():
+                rows = list(
+                    DocumentService.model
+                    .select(DocumentService.model.id)
+                    .where(
+                        DocumentService.model.kb_id == kb_id,
+                        DocumentService.model.run.in_(list(statuses_set)),
+                    )
+                    .limit(MAX_BULK_BY_STATUS)
+                )
+                return [r.id for r in rows]
+
+            eligible_ids = await thread_pool_exec(_query_by_status_sync)
+            if len(eligible_ids) >= MAX_BULK_BY_STATUS:
+                logging.warning(
+                    f"[bulk_parse/start] kb={kb_id} statuses={statuses_set} hit limit {MAX_BULK_BY_STATUS}"
+                )
+        else:
+            # ── 模式 B: 调用方给定 doc_ids (≤1000) ──
+            if len(doc_ids) > MAX_BULK_DOC_IDS:
+                return get_data_error_result(message=f"单次最多 {MAX_BULK_DOC_IDS} 个 doc")
+            docs_in_kb = list(DocumentService.model.select().where(
+                DocumentService.model.id.in_(doc_ids),
+                DocumentService.model.kb_id == kb_id,
+            ))
+            doc_map = {d.id: d for d in docs_in_kb}
+            missing = []
+            for doc_id in doc_ids:
+                doc = doc_map.get(doc_id)
+                if not doc:
+                    missing.append(doc_id)
+                    continue
+                run_val = str(doc.run)
+                if run_val == TaskStatus.RUNNING.value:
+                    skipped_running += 1
+                    continue
+                if run_val == TaskStatus.DONE.value:
+                    skipped_done += 1
+                    continue
+                eligible_ids.append(doc_id)
+            if missing:
+                sample = ", ".join(missing[:5])
+                more = f" (and {len(missing) - 5} more)" if len(missing) > 5 else ""
+                return get_data_error_result(
+                    message=f"以下 doc 不存在或不属于 KB {kb_id}: {sample}{more}"
+                )
+
+        if not eligible_ids:
+            extra = ""
+            if skipped_running or skipped_done:
+                extra = f" (跳过 {skipped_running} RUNNING + {skipped_done} DONE)"
+            return get_data_error_result(message=f"没有可批量解析的 doc{extra}")
+
+        job = bulk_parse_service.create_job(kb_id, eligible_ids, batch_size, uid)
+        return get_json_result(data={
+            "job": job,
+            "skipped_running": skipped_running,
+            "skipped_done": skipped_done,
+            "selected_total": len(eligible_ids),
+        })
+    except (ValueError, RuntimeError) as e:
+        return get_data_error_result(message=str(e))
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_parse/stop", methods=["POST"])  # noqa: F821
+@login_required
+@validate_request("kb_id")
+async def bulk_parse_stop():
+    """
+    body: {kb_id: str, job_id?: str}
+    停止 KB 的批量任务:
+      - 当前批次 RUNNING doc → CANCEL (走 /run 同套逻辑)
+      - 未派发批次 doc → 直接丢弃 (它们还是原状态, 没动过)
+      - 释放全局活跃锁, 推进队列下一个 KB
+    """
+    req = await get_request_json()
+    kb_id = req["kb_id"]
+    job_id = req.get("job_id")
+    uid = current_user.id
+
+    try:
+        result = bulk_parse_service.stop_job(kb_id, job_id)
+
+        # 把当前批次 RUNNING doc 真 cancel (同 /run cancel 逻辑)
+        cancelled_now = 0
+        for doc_id in (result.get("current_batch_doc_ids") or []):
+            if not DocumentService.accessible(doc_id, uid):
+                continue
+            e, doc = DocumentService.get_by_id(doc_id)
+            if not e:
+                continue
+            if str(doc.run) == TaskStatus.RUNNING.value:
+                def _cancel_one(_doc_id=doc_id, _doc=doc):
+                    tasks = list(TaskService.query(doc_id=_doc_id))
+                    has_unfinished = any((t.progress or 0) < 1 for t in tasks)
+                    if has_unfinished:
+                        cancel_all_task_of(_doc_id)
+                    DocumentService.update_by_id(_doc_id, {"run": TaskStatus.CANCEL.value, "progress": 0})
+                await thread_pool_exec(_cancel_one)
+                cancelled_now += 1
+
+        return get_json_result(data={
+            "job_id": result.get("job_id"),
+            "cancelled_running": cancelled_now,
+            "cancelled_pending": result.get("cancelled_pending_docs", 0),
+            "next_kb": result.get("next_kb"),
+        })
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_parse/cancel_all", methods=["POST"])  # noqa: F821
+@login_required
+async def bulk_parse_cancel_all():
+    """
+    qh-fork(2026-05-16): 紧急停所有 KB 的批量任务 + 清干净 redis state。
+
+    用途: 真出事时一键灭火 (例如 orchestrator 卡死、redis 残留太多)。
+    安全: 只停当前用户**有权限**的 KB, 防止误清他人 KB 的 active job。
+    返回:
+      - stopped: [{kb_id, job_id, cancelled_running, cancelled_pending}, ...]
+      - skipped_no_permission: [kb_id, ...]  (用户无权限的, 没动)
+    """
+    uid = current_user.id
+    stopped = []
+    skipped = []
+    try:
+        for kb_id in bulk_parse_service.list_all_active_kbs():
+            try:
+                e, kb = KnowledgebaseService.get_by_id(kb_id)
+                if not e or not check_kb_team_permission(kb, uid):
+                    skipped.append(kb_id)
+                    continue
+                r = bulk_parse_service.stop_job(kb_id)
+                # 当前批 RUNNING doc → CANCEL (同 /bulk_parse/stop 逻辑)
+                cancelled_running = 0
+                for doc_id in (r.get("current_batch_doc_ids") or []):
+                    e2, doc = DocumentService.get_by_id(doc_id)
+                    if e2 and str(doc.run) == TaskStatus.RUNNING.value:
+                        def _cancel_one(_doc_id=doc_id):
+                            tasks = list(TaskService.query(doc_id=_doc_id))
+                            if any((t.progress or 0) < 1 for t in tasks):
+                                cancel_all_task_of(_doc_id)
+                            DocumentService.update_by_id(_doc_id, {"run": TaskStatus.CANCEL.value, "progress": 0})
+                        await thread_pool_exec(_cancel_one)
+                        cancelled_running += 1
+                stopped.append({
+                    "kb_id": kb_id,
+                    "job_id": r.get("job_id"),
+                    "cancelled_running": cancelled_running,
+                    "cancelled_pending": r.get("cancelled_pending_docs", 0),
+                })
+            except Exception as e:
+                logging.warning(f"[bulk_parse/cancel_all] kb={kb_id} stop failed: {e}")
+        return get_json_result(data={"stopped": stopped, "skipped_no_permission": skipped})
+    except Exception as e:
+        return server_error_response(e)
+
+
+@manager.route("/bulk_parse/status", methods=["GET"])  # noqa: F821
+@login_required
+async def bulk_parse_status():
+    """
+    query: kb_id=...
+    返回当前 KB 的 active job 状态 + 全局排队信息。
+    前端 10s 轮询。
+    """
+    kb_id = request.args.get("kb_id")
+    if not kb_id:
+        return get_data_error_result(message="kb_id required")
+    try:
+        # KB 权限 check, 防止跨 tenant 信息泄露 (status 接口虽轻, 但能探测他人 KB 解析状态)
+        e, kb = KnowledgebaseService.get_by_id(kb_id)
+        if not e:
+            return get_data_error_result(message="Can't find this dataset!")
+        if not check_kb_team_permission(kb, current_user.id):
+            return get_json_result(data=False, message="No authorization.", code=RetCode.AUTHENTICATION_ERROR)
+        return get_json_result(data=bulk_parse_service.get_kb_status(kb_id))
+    except Exception as e:
+        return server_error_response(e)

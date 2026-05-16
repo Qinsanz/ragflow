@@ -1,0 +1,88 @@
+###############################################################################
+# docker-compose-qh-debug.yml
+# 调试容器, 跟生产容器 (docker-ragflow-qh) 并存在 234 同一台机器上。
+#
+# === 文件放置 ===
+#   host 路径: /backup/docker-compose-qh-debug.yml
+#   跟所有热修 .py 一致, /backup/ 是 single source of truth。
+#   因为 compose 文件移出 docker/ 目录, 所有 host 路径都用**绝对路径**
+#   (不能再用 ./nginx/xxx 相对路径)。
+#
+# === 设计原则 ===
+#   1. 只启 web (ragflow_server + nginx), 不跑 task_executor / data_sync / admin_server
+#      → 避免跟生产抢同一个 Redis 队列 / 同步任务
+#   2. 数据全部共享生产 (MySQL / ES / Milvus / Redis / MinIO 同一套)
+#      → 写操作小心, 读 / 调试接口安全
+#   3. 端口跟生产 39xxx 错开到 49xxx
+#   4. /backup/ 热修 mount 跟生产完全一致, 改完一行 scp 就两边共享
+#      (Python 进程不热重载, 但调试容器随时重启不影响生产)
+#
+# === 用法 ===
+#   docker compose -f /backup/docker-compose-qh-debug.yml up -d
+#   # 直连 API: http://192.168.0.234:49380/v1/...
+#   # 带 nginx (前端是 39080 的相对路径, 用 49080 可能不通, 调试用 49380 即可)
+#
+#   # 改完 /backup/<x>.py 后:
+#   docker compose -f /backup/docker-compose-qh-debug.yml restart
+#
+# === 隔离边界 ===
+#   container_name : docker-ragflow-qh-debug   (跟生产互斥, 不会冲突)
+#   ports          : 49080/49443/49380-49382   (生产 39xxx)
+#   logs           : /backup/ragflow-logs-qh-debug
+#   task_executor  : disabled                  (跟生产共用 Redis 队列, 不能并存)
+#   data_sync      : disabled
+#   admin_server   : disabled                  (不需要)
+###############################################################################
+services:
+  ragflow-qh-debug:
+    container_name: docker-ragflow-qh-debug
+    image: ragflow:qh
+    command:
+      # 只跑 web, 关掉其它会跟生产抢队列的组件
+      - --disable-taskexecutor
+      - --disable-datasync
+      - --workers=1                  # workers 不影响 web, 是 task_executor 数量; 关了也得给 1
+    ports:
+      - "49080:80"
+      - "49443:443"
+      - "49380:9380"
+      - "49381:9381"
+      - "49382:9382"
+    volumes:
+      # logs 独立, 避免跟生产容器写同一目录
+      - /backup/ragflow-logs-qh-debug:/ragflow/logs
+      # 共享生产的 nginx / 配置 / 入口脚本 (绝对路径, 因为 compose 文件移到 /backup/)
+      - /data/project/ragflow/docker/nginx/ragflow.conf:/etc/nginx/conf.d/ragflow.conf
+      - /data/project/ragflow/docker/nginx/proxy.conf:/etc/nginx/proxy.conf
+      - /data/project/ragflow/docker/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - /data/project/ragflow/docker/service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
+      - /data/project/ragflow/docker/entrypoint.sh:/ragflow/entrypoint.sh
+      # 热修 mount: 跟生产 docker-compose-qh-zy.yml 完全一致, 同源 /backup/
+      - /backup/pdf_parser.py:/ragflow/deepdoc/parser/pdf_parser.py:ro
+      - /backup/milvus_sync_api.py:/ragflow/api/apps/restful_apis/milvus_sync_api.py:ro
+      - /backup/doc.py:/ragflow/api/apps/sdk/doc.py:ro
+      - /backup/milvus_conn.py:/ragflow/common/doc_store/milvus_conn.py:ro
+      - /backup/task_service.py:/ragflow/api/db/services/task_service.py:ro
+      - /backup/__init__.py:/ragflow/api/apps/__init__.py:ro
+      - /backup/document_app.py:/ragflow/api/apps/document_app.py:ro
+      - /backup/kb_app.py:/ragflow/api/apps/kb_app.py:ro
+    env_file: /data/project/ragflow/docker/.env
+    networks:
+      - ragflow
+    restart: unless-stopped
+    pids_limit: 16384
+    ulimits:
+      nproc: 65535
+      nofile:
+        soft: 65535
+        hard: 65535
+    dns_opt:
+      - "timeout:2"
+      - "attempts:5"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  ragflow:
+    name: docker_ragflow
+    external: true

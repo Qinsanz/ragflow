@@ -4,21 +4,35 @@
 # 激进性能配置 - 专用于大批量重跑解析任务 (zy = "增压" / 大批量场景)
 # 跑完批量任务后切回 docker-compose-qh.yml (默认稳定版)
 #
-# === 并发拓扑 ===
-#   8 task_executor 进程 × 2 doc/进程 × 8 page/doc = 128 路 OCR 并发
-#   适合自部署 vision OCR 多 GPU LB 后端 (例如 deepseek-ocr2 8 卡部署)
+# === 并发拓扑 (2026-05-16 事故恢复期, 96 → 24 路降并发) ===
+#   6 task_executor 进程 × 1 doc/进程 × 4 page/doc = 24 路 OCR 并发
+#   单卡负载 = 24 / 6 = 4 路 (大幅低于 vLLM 安全上限, 给端点留余量自愈)
 #
-# === 内存预估 ===
-#   ragflow 容器单独峰值 ~15 GB
-#   叠加同事 OCR 服务 (8 worker × ~30 GB RSS) 约 250 GB
-#   建议物理内存 ≥ 256 GB, 推荐 512 GB
+#   背景: 2026-05-16 06:05 fineserver OCR 集群整机宕机 ~7 小时, 根因是
+#   vLLM 60s 看门狗 (ENGINE_ITERATION_TIMEOUT_S) 在 96 路并发下被打穿,
+#   engine 永久死, 没有自愈机制。详见
+#   docs/qh/2026-05-16-deepseek-ocr2-fineserver-outage-v2.html §5.2。
+#
+# === 回拨路线 (按顺序, 不要跳) ===
+#   恢复期 (现在):  VOC=4 / MCT=1 / workers=6 = 24 路  ← 当前配置
+#   稳定 1 天后:    VOC=8 / MCT=1 / workers=6 = 48 路  (单卡 8 路)
+#   不要回到 96 路 — 那是事故前的配置, vLLM 看门狗 60s 必再撞墙。
+#   只有 fineserver 上把 VLLM_ENGINE_ITERATION_TIMEOUT_S 改到 1200s
+#   + 进程 while-loop 自愈 + auth-debug log 关掉之后, 才能考虑 48 → 96。
+#
+# === 内存预估 (24 路恢复期版) ===
+#   ragflow 容器单独峰值 ~8 GB (单进程只 1 doc, 比 96 路时低很多)
+#   叠加同事 OCR 服务 (6 worker × ~30 GB RSS) 约 190 GB
+#   建议物理内存 ≥ 256 GB
 #
 # === 前置条件 ===
 #   1. swappiness=1 或关 swap, 避免内存吃紧时拖死整机
 #      echo 1 > /proc/sys/vm/swappiness
-#   2. 仓库代码必须包含 VISION_OCR_CONCURRENCY 支持 (pdf_parser.py VisionParser)
-#      验证: grep -c VISION_OCR_CONCURRENCY ../deepdoc/parser/pdf_parser.py  # 应该 >= 1
-#   3. 后端 OCR 服务有多 worker LB, 单 endpoint 受限的场景 (单 vLLM 实例) 不要用
+#   2. /backup/pdf_parser.py 必须包含 VISION_OCR_CONCURRENCY 支持 (VisionParser)
+#      验证: grep -c VISION_OCR_CONCURRENCY /backup/pdf_parser.py  # 应该 >= 1
+#   3. 后端 OCR 服务有多 worker LB (当前 6 卡部署),
+#      单 endpoint 受限的场景 (单 vLLM 实例) 不要用
+#   4. 后端 GPU 数变化时同步调整: --workers 跟 GPU 数对齐, 总并发 = GPU × 16 路
 #
 # === 用法 ===
 #   切换到激进版:
@@ -31,8 +45,9 @@
 #
 # === 注意 ===
 #   两份 compose 文件 container_name 都是 docker-ragflow-qh, 互斥, 不能同时起。
-#   挂载路径 ../deepdoc/parser/pdf_parser.py 是相对于本文件所在的 docker/ 目录,
-#   指向仓库源码本身, 不依赖 /backup 等运行时目录。
+#   热修源码统一放在 /backup/ 下 (single source of truth, 避免到处找热修文件),
+#   compose 用绝对路径 mount 进容器对应位置, 改完 /backup/xxx 后必须
+#   `docker compose ... up -d` 触发 recreate 才生效 (Python 进程无热重载)。
 ###############################################################################
 services:
   ragflow-qh:
@@ -40,10 +55,12 @@ services:
     image: ragflow:qh
     command:
       - --enable-adminserver
-      - --workers=8                  # 8 个 task_executor 进程, 对齐后端 GPU 数
+      - --workers=6                  # 6 个 task_executor 进程, 对齐后端 GPU 数 (2026-05-14 由 8 改 6)
     environment:
-      - VISION_OCR_CONCURRENCY=8     # 单 doc 8 page 并发 OCR (要求新版 pdf_parser.py)
-      - MAX_CONCURRENT_TASKS=2       # 单进程 2 doc 并发, 控制内存峰值
+      - VISION_OCR_CONCURRENCY=4     # 8 → 4 (2026-05-16 事故恢复期): 单 doc 内 page 并发减半
+      - MAX_CONCURRENT_TASKS=1       # 2 → 1 (2026-05-16 事故恢复期): 单进程 1 doc 串行
+      # 总并发 = workers × MCT × VOC = 6 × 1 × 4 = 24 路 (恢复期), 单卡 4 路
+      # 稳定 1 天后回拨 48 路: VOC=8, MCT=1 (注释里有完整路线说明)
     ports:
       - "39080:80"
       - "39443:443"
@@ -57,9 +74,32 @@ services:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf
       - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template
       - ./entrypoint.sh:/ragflow/entrypoint.sh
-      # 热修 mount: 指向仓库内源码, 改动 git pull 后立刻生效, 无需重打镜像
-      - ../deepdoc/parser/pdf_parser.py:/ragflow/deepdoc/parser/pdf_parser.py
-      - ../api/apps/restful_apis/milvus_sync_api.py:/ragflow/api/apps/restful_apis/milvus_sync_api.py
+      # 热修 mount: /backup/qh-hotmount/ 是 single source of truth, 一次推一整套。
+      # 改完 /backup/qh-hotmount/xxx 必须 docker compose ... up -d 触发 recreate,
+      # Python 进程不热重载; 前端 dist 是 ro bind, 解压新版本即时生效。
+      # bind 单文件 mount: host 上必须先存在该文件, 否则 docker 会创建空目录占位导致启动崩。
+      - /backup/qh-hotmount/pdf_parser.py:/ragflow/deepdoc/parser/pdf_parser.py:ro
+      - /backup/qh-hotmount/milvus_sync_api.py:/ragflow/api/apps/restful_apis/milvus_sync_api.py:ro
+      # chunks-POST 线程化 + ES/Milvus 批量删 (commit 71b0da887, 用户无感切批)
+      - /backup/qh-hotmount/doc.py:/ragflow/api/apps/sdk/doc.py:ro
+      - /backup/qh-hotmount/milvus_conn.py:/ragflow/common/doc_store/milvus_conn.py:ro
+      # qh-fork 调试: queue_tasks 内部 9 段插桩, 关联 chunks-POST step6 大头
+      - /backup/qh-hotmount/task_service.py:/ragflow/api/db/services/task_service.py:ro
+      # qh-fork: Druid-like access middleware (before/after_request 慢请求 WARN)
+      # env RAGFLOW_DISABLE_ACCESS_LOG=1 紧急关; RAGFLOW_SLOW_REQ_MS 调阈值 (默认 500)
+      - /backup/qh-hotmount/__init__.py:/ragflow/api/apps/__init__.py:ro
+      # qh-fork 调试 (2026-05-14): list/filter/kb-detail 分段日志
+      - /backup/qh-hotmount/document_app.py:/ragflow/api/apps/document_app.py:ro
+      - /backup/qh-hotmount/kb_app.py:/ragflow/api/apps/kb_app.py:ro
+      # qh-fork(2026-05-16, commit 55e8e622b): 批量解析编排器 + OCR 雪崩防御
+      # task_executor: redis 熔断 (ragflow:ocr_paused) + bulk_parse_orchestrator
+      - /backup/qh-hotmount/task_executor.py:/ragflow/rag/svr/task_executor.py:ro
+      # cv_model: OpenAI SDK 内部 retry 关闭 (max_retries=0), 避免应用层 × SDK = ×3 放大
+      - /backup/qh-hotmount/cv_model.py:/ragflow/rag/llm/cv_model.py:ro
+      # 批量解析 service (新文件, 必挂)
+      - /backup/qh-hotmount/bulk_parse_service.py:/ragflow/api/db/services/bulk_parse_service.py:ro
+      # 前端 dist 热挂载 (npm build → tar -czf → scp 替换 /backup/qh-hotmount/dist/ 即时生效)
+      - /backup/qh-hotmount/dist:/ragflow/web/dist:ro
     env_file: .env
     networks:
       - ragflow

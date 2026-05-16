@@ -36,26 +36,36 @@ export function useSelectDatasetFilters() {
     }
     return list;
   }, [filter.run_status, t]);
+  // qh-fork(2026-05-15): 大 KB 可能有数千 unique tag, 老代码 spread 全部进 checkbox list
+  // → 浏览器渲染 thousands of DOM 节点直接卡死。改成按 count 排序后只取 top 50,
+  // 配合 canSearch 输入框在 displayed 50 内本地过滤。要找 top 50 之外的标签暂不支持
+  // (将来加 backend autocomplete API 时再扩)。
+  const TAG_DISPLAY_LIMIT = 50;
   const tags = useMemo(() => {
     if (filter.tags) {
-      return Object.keys(filter.tags).map((x) => ({
-        id: x,
-        label: x,
-        count: filter.tags[x],
-      }));
+      return Object.keys(filter.tags)
+        .map((x) => ({
+          id: x,
+          label: x,
+          count: filter.tags[x],
+        }))
+        .sort((a, b) => (b.count || 0) - (a.count || 0))
+        .slice(0, TAG_DISPLAY_LIMIT);
     }
     return [];
   }, [filter.tags]);
 
-  // 客户标签：后端 documentFilter 接口暂未返回聚合（customer_tags），
-  // 这里只放「未打/已打」两个常量过滤项 + canSearch 输入框，让用户自由输入任意值。
+  // 客户标签：同上的 top-N 截断, 避免大 KB 数千 customer_tag 把页面挤死。
   const customerTags = useMemo(() => {
     if (filter.customer_tags) {
-      return Object.keys(filter.customer_tags).map((x) => ({
-        id: x,
-        label: x,
-        count: (filter.customer_tags as Record<string, number>)[x],
-      }));
+      return Object.keys(filter.customer_tags)
+        .map((x) => ({
+          id: x,
+          label: x,
+          count: (filter.customer_tags as Record<string, number>)[x],
+        }))
+        .sort((a, b) => (b.count || 0) - (a.count || 0))
+        .slice(0, TAG_DISPLAY_LIMIT);
     }
     return [];
   }, [filter.customer_tags]);
@@ -81,6 +91,7 @@ export function useSelectDatasetFilters() {
           ...tags,
         ],
         canSearch: true,
+        acceptCustomValues: true,
       },
       {
         field: 'customer_tags',
@@ -99,6 +110,7 @@ export function useSelectDatasetFilters() {
           ...customerTags,
         ],
         canSearch: true,
+        acceptCustomValues: true,
       },
     ] as FilterCollection[];
   }, [

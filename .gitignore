@@ -237,7 +237,18 @@ internal/cpp/cmake-build-debug/
 # Claude Code IDE
 .claude/
 
+# qh-fork: scp 中转用临时文件 (热修部署流程, 见 docs/qh/2026-03-17-custom-build-deploy.md)
+qh-b64*.txt
+qh-debug*.txt
+qh-debug-files.tar.gz
+
 # Go server build output
 bin/*
 !bin/.gitkeep
 /.playwright-mcp/
+# playwright 测试残留 (截图/网络日志)
+bulk-parse-*.png
+*.playwright-trace.zip
+
+# qh-fork: 热部署中转目录 (一次性 scp 包, 不入版本)
+/qh-hotmount/

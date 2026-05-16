@@ -240,6 +240,23 @@ const methods = {
     url: api.bulkUpdateDocumentExt,
     method: 'post',
   },
+  // qh-fork(2026-05-16): 批量解析编排器
+  bulk_parse_start: {
+    url: api.bulk_parse_start,
+    method: 'post',
+  },
+  bulk_parse_stop: {
+    url: api.bulk_parse_stop,
+    method: 'post',
+  },
+  bulk_parse_status: {
+    url: api.bulk_parse_status,
+    method: 'get',
+  },
+  bulk_parse_preview: {
+    url: api.bulk_parse_preview,
+    method: 'post',
+  },
   // getMetaData: {
   //   url: getMetaData,
   //   method: 'get',

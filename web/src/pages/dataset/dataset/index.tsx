@@ -20,12 +20,14 @@ import { useFetchKnowledgeBaseConfiguration } from '@/hooks/use-knowledge-reques
 import { LucidePlus } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useParams } from 'react-router';
 import { MetadataType } from '../components/metedata/constant';
 import { useManageMetadata } from '../components/metedata/hooks/use-manage-modal';
 import { ManageMetadataModal } from '../components/metedata/manage-modal';
 import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
 import { BulkEditExtModal } from './bulk-edit-ext-modal';
 import { BulkEditTagsModal } from './bulk-edit-tags-modal';
+import { BulkParseToolbar } from './bulk-parse-toolbar';
 import { DatasetTable } from './dataset-table';
 import Generate from './generate-button/generate';
 import { ReparseDialog } from './reparse-dialog';
@@ -36,6 +38,7 @@ import { useHandleUploadDocument } from './use-upload-document';
 
 export default function Dataset() {
   const { t } = useTranslation();
+  const { id: kbIdFromUrl } = useParams();
   const {
     documentUploadVisible,
     hideDocumentUploadModal,
@@ -176,7 +179,12 @@ export default function Dataset() {
               </p>
             </div>
           }
-          preChildren={<Generate disabled={!(dataSetData.chunk_num > 0)} />}
+          preChildren={
+            <div className="flex items-center gap-2 flex-1">
+              {kbIdFromUrl && <BulkParseToolbar kbId={kbIdFromUrl} />}
+              <Generate disabled={!(dataSetData.chunk_num > 0)} />
+            </div>
+          }
           // preChildren={
           //   <Button
           //     variant={'ghost'}

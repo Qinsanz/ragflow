@@ -338,17 +338,22 @@ export const useFetchKnowledgeBaseConfiguration = (props?: {
   const [searchParams] = useSearchParams();
   const knowledgeBaseId = searchParams.get('id') || id;
 
-  let queryKey: (KnowledgeApiAction | number)[] = [
+  // qh-fork(2026-05-15): queryKey 加 knowledgeBaseId, 不同 KB 间不互相污染缓存;
+  // staleTime=5s + gcTime=30s 让同 KB burst (一个页面多个组件 mount) 内 React Query
+  // 自然 dedup 成 1 次 /v1/kb/detail 请求, 避免之前 3-4 个并发 detail 调用。
+  let queryKey: (KnowledgeApiAction | number | string | undefined)[] = [
     KnowledgeApiAction.FetchKnowledgeDetail,
+    knowledgeBaseId,
   ];
   if (typeof refreshCount === 'number') {
-    queryKey = [KnowledgeApiAction.FetchKnowledgeDetail, refreshCount];
+    queryKey.push(refreshCount);
   }
 
   const { data, isFetching: loading } = useQuery<IKnowledge>({
     queryKey,
     initialData: {} as IKnowledge,
-    gcTime: 0,
+    staleTime: 5_000,
+    gcTime: 30_000,
     queryFn: async () => {
       if (isEdit) {
         const { data } = await kbService.get_kb_detail({

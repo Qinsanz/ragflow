@@ -59,11 +59,12 @@ import exceptiongroup
 import faulthandler
 import numpy as np
 from peewee import DoesNotExist
-from common.constants import LLMType, ParserType, PipelineTaskType
+from common.constants import LLMType, ParserType, PipelineTaskType, TaskStatus
 from api.db.services.document_service import DocumentService
 from api.db.services.doc_metadata_service import DocMetadataService
 from api.db.services.llm_service import LLMBundle
 from api.db.services.task_service import TaskService, has_canceled, CANVAS_DEBUG_DOC_ID, GRAPH_RAPTOR_FAKE_DOC_ID
+from api.db.services import bulk_parse_service
 from api.db.services.file2document_service import File2DocumentService
 from api.db.joint_services.tenant_model_service import get_model_config_by_type_and_name, get_tenant_default_model_by_type
 from common.versions import get_ragflow_version
@@ -1438,6 +1439,229 @@ async def report_status():
         await asyncio.sleep(30)
 
 
+BULK_PARSE_ORCHESTRATOR_LOCK_KEY = "bulk_parse_orchestrator"
+
+
+def _cleanup_stale_orchestrator_lock():
+    """qh-fork(2026-05-16): 启动时清残留 orchestrator lock。
+
+    背景: lock TTL 30s, 上次进程 kill -9 异常退出后 key 残留, 新进程
+    leader election 要等最长 30s 才生效。启动时主动清掉, 缩短"沉默期"到 0。
+    安全: 此函数只在 process 启动 main() 时调一次, 此时还没 task 在跑。
+    """
+    try:
+        REDIS_CONN.delete(BULK_PARSE_ORCHESTRATOR_LOCK_KEY)
+        logging.info(f"[bulk_parse_orch] startup cleanup: deleted stale lock key={BULK_PARSE_ORCHESTRATOR_LOCK_KEY}")
+    except Exception as e:
+        logging.warning(f"[bulk_parse_orch] startup cleanup lock failed: {e}")
+
+
+async def bulk_parse_orchestrator():
+    """
+    qh-fork(2026-05-16): 批量解析编排器后台 task。
+
+    职责:
+      - 跟 report_status 一样独立 async task
+      - leader election (RedisDistributedLock): 多 task_executor 进程只有 leader 跑
+      - 每 10s 扫全局 active KB → 检查当前批次是否全完成 → 推进下一批
+      - 全部批完成 → 释放全局活跃锁 → 推进队列下一个 KB
+
+    判断"完成"标准: doc.run in (DONE, FAIL, CANCEL),不再 RUNNING
+
+    防御:
+      - 外层 try/except 包整个 while 循环, 单次循环抛任何异常 (含 acquire/release)
+        都不会让这个 task 退出。task 退出 = orchestrator 永远不再推进。
+    """
+    orchestrator_lock = RedisDistributedLock(
+        BULK_PARSE_ORCHESTRATOR_LOCK_KEY, lock_value=CONSUMER_NAME, timeout=30
+    )
+    while not stop_event.is_set():
+        try:
+            await asyncio.sleep(10)
+
+            # Leader election
+            is_leader = False
+            try:
+                is_leader = orchestrator_lock.acquire()
+            except Exception as e:
+                logging.warning(f"[bulk_parse_orch] acquire lock failed: {e}")
+            if not is_leader:
+                continue
+
+            try:
+                await _bulk_parse_tick()
+            except Exception as e:
+                logging.exception(f"[bulk_parse_orch] tick exception: {e}")
+            finally:
+                try:
+                    orchestrator_lock.release()
+                except Exception as e:
+                    logging.warning(f"[bulk_parse_orch] release lock failed: {e}")
+        except asyncio.CancelledError:
+            raise  # 允许 task 被正常 cancel (main 退出时)
+        except Exception as e:
+            # 极端情况兜底: sleep 自身抛 / 上面 except 块再抛之类
+            logging.exception(f"[bulk_parse_orch] outer loop exception: {e}")
+            await asyncio.sleep(5)  # 防 tight-loop 错误把日志刷爆
+
+
+async def _bulk_parse_tick():
+    """单次推进逻辑(在 leader lock 内)。"""
+    active_kb = bulk_parse_service.get_global_active_kb()
+    if not active_kb:
+        return  # 没有活跃 KB,什么都不做
+
+    job_id = bulk_parse_service.get_kb_active_job(active_kb)
+    if not job_id:
+        # 异常: global_active 有但 KB 没 active job,清掉 global_active
+        logging.warning(f"[bulk_parse_orch] kb={active_kb} has global_active but no kb_active job, cleanup")
+        REDIS_CONN.delete(bulk_parse_service.GLOBAL_ACTIVE_KEY)
+        bulk_parse_service._promote_next_kb_in_queue()
+        return
+
+    job = bulk_parse_service.get_job(active_kb, job_id)
+    if not job:
+        logging.warning(f"[bulk_parse_orch] job not found kb={active_kb} job={job_id}, cleanup")
+        REDIS_CONN.delete(bulk_parse_service._kb_active_key(active_kb))
+        REDIS_CONN.delete(bulk_parse_service.GLOBAL_ACTIVE_KEY)
+        bulk_parse_service._promote_next_kb_in_queue()
+        return
+
+    if job.get("status") not in ("running",):
+        return  # queued / stopped / done — 不动
+
+    current_idx = job.get("current_batch", 0)
+    batches = job.get("batches", [])
+
+    # 第一次进入(current_batch=0 且还没派发过)— 派发首批
+    if current_idx == 0 and not job.get("first_batch_dispatched"):
+        await _dispatch_batch(job, batches[0])
+        job["first_batch_dispatched"] = True
+        job["updated_at"] = int(time.time())
+        bulk_parse_service.save_job(active_kb, job_id, job)
+        logging.info(f"[bulk_parse_orch] dispatched first batch kb={active_kb} job={job_id} size={len(batches[0])}")
+        return
+
+    # 检查当前批次完成情况
+    current_doc_ids = batches[current_idx]
+    curr_succ, curr_fail, curr_cancel, still_running = await thread_pool_exec(_check_batch_status, current_doc_ids)
+
+    # 累加: 历史批次的统计 acc_* + 当前批快照 curr_* = 用户看到的实时数字
+    # acc_* 只在批次切换时 commit, 保证 in-progress 时读出准确,切换时不重复累加
+    acc_succ = job.get("acc_succeeded", 0)
+    acc_fail = job.get("acc_failed", 0)
+    acc_cancel = job.get("acc_cancelled", 0)
+
+    job["succeeded"] = acc_succ + curr_succ
+    job["failed"] = acc_fail + curr_fail
+    job["cancelled"] = acc_cancel + curr_cancel
+    # done = "已结束的 doc 数" (成功+失败+取消), 作为进度条 N/total 的分子。
+    # 故意保留 `done` 字段名兼容前端;前端如需区分细分, 读 succeeded/failed/cancelled。
+    job["done"] = job["succeeded"] + job["failed"] + job["cancelled"]
+
+    if still_running == 0:
+        # 当前批结束 → commit 累加器
+        job["acc_succeeded"] = acc_succ + curr_succ
+        job["acc_failed"] = acc_fail + curr_fail
+        job["acc_cancelled"] = acc_cancel + curr_cancel
+
+        next_idx = current_idx + 1
+        if next_idx >= len(batches):
+            # 全部批次完成 → done
+            job["status"] = "done"
+            job["current_batch"] = current_idx  # 保持最后一批 idx
+            job["updated_at"] = int(time.time())
+            bulk_parse_service.save_job(active_kb, job_id, job)
+            REDIS_CONN.delete(bulk_parse_service._kb_active_key(active_kb))
+            REDIS_CONN.delete(bulk_parse_service.GLOBAL_ACTIVE_KEY)
+            next_kb = bulk_parse_service._promote_next_kb_in_queue()
+            logging.info(
+                f"[bulk_parse_orch] DONE kb={active_kb} job={job_id} "
+                f"succ={job['succeeded']} fail={job['failed']} cancel={job['cancelled']} total={job['total']} next_kb={next_kb}"
+            )
+        else:
+            # 派发下一批
+            await _dispatch_batch(job, batches[next_idx])
+            job["current_batch"] = next_idx
+            job["updated_at"] = int(time.time())
+            bulk_parse_service.save_job(active_kb, job_id, job)
+            logging.info(
+                f"[bulk_parse_orch] advance kb={active_kb} job={job_id} batch={next_idx}/{len(batches)} size={len(batches[next_idx])} "
+                f"acc_succ={job['acc_succeeded']} acc_fail={job['acc_failed']}"
+            )
+    else:
+        # 当前批次未完成, 仅更新进度快照
+        job["updated_at"] = int(time.time())
+        bulk_parse_service.save_job(active_kb, job_id, job)
+
+
+def _check_batch_status(doc_ids: list) -> tuple:
+    """sync 检查一组 doc 的状态, 返回 (succeeded, failed, cancelled, still_running)。
+
+    语义:
+      - DONE  → succeeded (真成功)
+      - FAIL  → failed    (解析失败, 不阻塞推进)
+      - CANCEL → cancelled (取消, 不阻塞)
+      - 其它 (RUNNING / PENDING / 异常) → still_running, 继续等
+    """
+    succeeded = 0
+    failed = 0
+    cancelled = 0
+    still_running = 0
+    for doc_id in doc_ids:
+        try:
+            e, doc = DocumentService.get_by_id(doc_id)
+            if not e:
+                # doc 被删了, 算 cancelled 不阻塞推进 (避免永久卡住)
+                cancelled += 1
+                continue
+            run_val = str(doc.run)
+            if run_val == TaskStatus.DONE.value:
+                succeeded += 1
+            elif run_val == TaskStatus.FAIL.value:
+                failed += 1
+            elif run_val == TaskStatus.CANCEL.value:
+                cancelled += 1
+            else:
+                still_running += 1
+        except Exception as e:
+            logging.warning(f"[bulk_parse_orch] check doc {doc_id} failed: {e}")
+            still_running += 1  # 保守: 算还在跑, 等下次再判
+    return succeeded, failed, cancelled, still_running
+
+
+async def _dispatch_batch(job: dict, doc_ids: list):
+    """把一批 doc 状态置 RUNNING 并入 task queue。"""
+    def _dispatch_sync():
+        kb_table_num_map = {}
+        dispatched = 0
+        for doc_id in doc_ids:
+            try:
+                e, doc = DocumentService.get_by_id(doc_id)
+                if not e:
+                    logging.warning(f"[bulk_parse_orch] dispatch: doc {doc_id} not found, skip")
+                    continue
+                # 状态门控: 只派 PENDING / FAIL / CANCEL, 已经 RUNNING/DONE 跳过
+                run_val = str(doc.run)
+                if run_val in (TaskStatus.RUNNING.value, TaskStatus.DONE.value):
+                    logging.info(f"[bulk_parse_orch] dispatch: doc {doc_id} run={run_val}, skip")
+                    continue
+                tenant_id = DocumentService.get_tenant_id(doc_id)
+                if not tenant_id:
+                    continue
+                # 改 doc.run=RUNNING + progress=0
+                DocumentService.update_by_id(doc_id, {"run": TaskStatus.RUNNING.value, "progress": 0})
+                doc_dict = doc.to_dict()
+                doc_dict["run"] = TaskStatus.RUNNING.value
+                DocumentService.run(tenant_id, doc_dict, kb_table_num_map)
+                dispatched += 1
+            except Exception as e:
+                logging.warning(f"[bulk_parse_orch] dispatch doc {doc_id} failed: {e}")
+        return dispatched
+
+    return await thread_pool_exec(_dispatch_sync)
+
+
 async def task_manager():
     try:
         await handle_task()
@@ -1533,11 +1757,26 @@ async def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     report_task = asyncio.create_task(report_status())
+    # qh-fork(2026-05-16): 批量解析编排器 (leader election 在内部, 多进程只 1 个跑)
+    # 启动前先清残留 lock, 缩短"沉默期" (kill -9 后 lock key 残留最长 30s)
+    _cleanup_stale_orchestrator_lock()
+    bulk_orch_task = asyncio.create_task(bulk_parse_orchestrator())
     tasks = []
 
     logging.info(f"RAGFlow ingestion is ready after {time.time() - start_ts}s initialization.")
     try:
         while not stop_event.is_set():
+            # qh-fork(2026-05-16): OCR 集群级熔断 — fineserver cron 探活发现
+            # OCR 健康端点 < 3/8 时, SET ragflow:ocr_paused 1 EX 300 (TTL 5min)。
+            # 此处轮询命中就停发任务、保留 doc PENDING 状态 (不标 FAIL),
+            # key 自然过期 / 被运维 DEL 后自动恢复。详见
+            # docs/qh/2026-05-16-deepseek-ocr2-fineserver-outage-v2.html §6.1。
+            # exist() 在 redis 故障时返回 None (falsy) → fail-open, 不会因
+            # redis 挂导致 ragflow 队列自锁。
+            if REDIS_CONN.exist("ragflow:ocr_paused"):
+                logging.warning("OCR cluster paused (ragflow:ocr_paused set), task_executor sleeping 30s")
+                await asyncio.sleep(30)
+                continue
             await task_limiter.acquire()
             t = asyncio.create_task(task_manager())
             tasks.append(t)
@@ -1546,7 +1785,8 @@ async def main():
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         report_task.cancel()
-        await asyncio.gather(report_task, return_exceptions=True)
+        bulk_orch_task.cancel()
+        await asyncio.gather(report_task, bulk_orch_task, return_exceptions=True)
     logging.error("BUG!!! You should not reach here!!!")
 
 

@@ -39,6 +39,19 @@ from rag.prompts.generator import vision_llm_describe_prompt
 
 from common.misc_utils import thread_pool_exec
 
+
+# qh-fork(2026-05-16): 关掉 OpenAI SDK 内部隐藏重试 (SDK 默认 max_retries=2,
+# 一次失败 SDK 偷偷再打 2 次)。重试主动权交给 pdf_parser._process_one 的 3 次
+# 应用层 retry, 避免 "应用层 3 × SDK 内部 3 = 9 次" 的放大效应把 OCR 端点打死。
+# 2026-05-16 fineserver OCR 整机宕机即与此叠加雪崩有关, 详见
+# docs/qh/2026-05-16-deepseek-ocr2-fineserver-outage-v2.html §5.5。
+# 模块级常量而非实例字段: 子类大多 `self.client = OpenAI(...)` 在
+# `super().__init__()` 之前调用, 此时 Base.__init__ 还没跑,
+# 任何放在 Base 里的实例字段都拿不到。
+# env 兜底: LLM_SDK_MAX_RETRIES=2 可一键恢复 SDK 默认行为做回滚。
+_SDK_MAX_RETRIES = int(os.environ.get("LLM_SDK_MAX_RETRIES", 0))
+
+
 class Base(ABC):
     def __init__(self, **kwargs):
         # Configure retry parameters
@@ -252,8 +265,8 @@ class GptV4(Base):
         if not base_url:
             base_url = "https://api.openai.com/v1"
         self.api_key = key
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         super().__init__(**kwargs)
@@ -283,8 +296,8 @@ class AzureGptV4(GptV4):
     def __init__(self, key, model_name, lang="Chinese", **kwargs):
         api_key = json.loads(key).get("api_key", "")
         api_version = json.loads(key).get("api_version", "2024-02-01")
-        self.client = AzureOpenAI(api_key=api_key, azure_endpoint=kwargs["base_url"], api_version=api_version)
-        self.async_client = AsyncAzureOpenAI(api_key=api_key, azure_endpoint=kwargs["base_url"], api_version=api_version)
+        self.client = AzureOpenAI(api_key=api_key, azure_endpoint=kwargs["base_url"], api_version=api_version, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncAzureOpenAI(api_key=api_key, azure_endpoint=kwargs["base_url"], api_version=api_version, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -418,8 +431,8 @@ class Zhipu4V(GptV4):
     _FACTORY_NAME = "ZHIPU-AI"
 
     def __init__(self, key, model_name="glm-4v", lang="Chinese", **kwargs):
-        self.client = OpenAI(api_key=key, base_url="https://open.bigmodel.cn/api/paas/v4/")
-        self.async_client = AsyncOpenAI(api_key=key, base_url="https://open.bigmodel.cn/api/paas/v4/")
+        self.client = OpenAI(api_key=key, base_url="https://open.bigmodel.cn/api/paas/v4/", max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url="https://open.bigmodel.cn/api/paas/v4/", max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -517,8 +530,8 @@ class StepFunCV(GptV4):
     def __init__(self, key, model_name="step-1v-8k", lang="Chinese", base_url="https://api.stepfun.com/v1", **kwargs):
         if not base_url:
             base_url = "https://api.stepfun.com/v1"
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -531,8 +544,8 @@ class VolcEngineCV(GptV4):
         if not base_url:
             base_url = "https://ark.cn-beijing.volces.com/api/v3"
         ark_api_key = json.loads(key).get("ark_api_key", "")
-        self.client = OpenAI(api_key=ark_api_key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=ark_api_key, base_url=base_url)
+        self.client = OpenAI(api_key=ark_api_key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=ark_api_key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = json.loads(key).get("ep_id", "") + json.loads(key).get("endpoint_id", "")
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -545,8 +558,8 @@ class LmStudioCV(GptV4):
         if not base_url:
             raise ValueError("Local llm url cannot be None")
         base_url = urljoin(base_url, "v1")
-        self.client = OpenAI(api_key="lm-studio", base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key="lm-studio", base_url=base_url)
+        self.client = OpenAI(api_key="lm-studio", base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key="lm-studio", base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -559,8 +572,8 @@ class OpenAI_APICV(GptV4):
         if not base_url:
             raise ValueError("url cannot be None")
         base_url = urljoin(base_url, "v1")
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name.split("___")[0]
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -600,8 +613,8 @@ class OpenRouterCV(GptV4):
         if not base_url:
             base_url = "https://openrouter.ai/api/v1"
         api_key = json.loads(key).get("api_key", "")
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self.client = OpenAI(api_key=api_key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -632,8 +645,8 @@ class LocalAICV(GptV4):
         if not base_url:
             raise ValueError("Local cv model url cannot be None")
         base_url = urljoin(base_url, "v1")
-        self.client = OpenAI(api_key="empty", base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key="empty", base_url=base_url)
+        self.client = OpenAI(api_key="empty", base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key="empty", base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name.split("___")[0]
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -644,8 +657,8 @@ class XinferenceCV(GptV4):
 
     def __init__(self, key, model_name="", lang="Chinese", base_url="", **kwargs):
         base_url = urljoin(base_url, "v1")
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -658,8 +671,8 @@ class GPUStackCV(GptV4):
         if not base_url:
             raise ValueError("Local llm url cannot be None")
         base_url = urljoin(base_url, "v1")
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         Base.__init__(self, **kwargs)
@@ -1269,8 +1282,8 @@ class RAGconCV(GptV4):
             base_url = "https://connect.ragcon.com/v1"
         
         # Initialize client
-        self.client = OpenAI(api_key=key, base_url=base_url)
-        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url)
+        self.client = OpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
+        self.async_client = AsyncOpenAI(api_key=key, base_url=base_url, max_retries=_SDK_MAX_RETRIES)
         self.model_name = model_name
         self.lang = lang
         

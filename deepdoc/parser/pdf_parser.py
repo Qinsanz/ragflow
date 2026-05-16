@@ -22,6 +22,7 @@ import random
 import re
 import sys
 import threading
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -1517,6 +1518,16 @@ class RAGFlowPdfParser:
 
     @staticmethod
     def total_page_number(fnm, binary=None):
+        # qh-fork: 快路径用 pypdf 只读 trailer /Root/Pages/Count, ~10ms 量级,
+        # 不解码任何 page 内容; 失败回退原 pdfplumber 全量 open (兼容加密/异常 PDF)。
+        # 背景: chunks-POST 路径上的 queue_tasks 仅为切 task 区间就要算页数,
+        # 16MB PDF 走 pdfplumber.open ~500ms × N doc, 是 batch 接口的最大头。
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(BytesIO(binary) if binary else fnm, strict=False)
+            return len(reader.pages)
+        except Exception as e:
+            logging.warning(f"total_page_number pypdf fast path failed, fallback to pdfplumber: {e}")
         try:
             with sys.modules[LOCK_KEY_pdfplumber]:
                 pdf = pdfplumber.open(fnm) if not binary else pdfplumber.open(BytesIO(binary))
@@ -2038,19 +2049,44 @@ class VisionParser(RAGFlowPdfParser):
         page_images = self.page_images or []
         total_imgs = len(page_images)
 
+        # qh-fork(2026-05-15): retry 用的"哑 callback" — 屏蔽 picture_vision_llm_chunk
+        # 内部 except 时 callback(-1, err) 的副作用。
+        # 背景: ragflow 的 set_progress 一旦把 task.progress 写到 -1 就锁死
+        # (TaskService.update_progress 的"current != -1 才允许更新"规则), 之后所有
+        # set_progress(0.58) 静默丢弃, _sync_progress 看到 task -1 + finished → doc FAIL。
+        # 所以单页 timeout 不能让 -1 上报, 等 3 次 retry 全失败再由 _process_one 决定。
+        def _silent_retry_callback(prog, msg=""):
+            if prog is not None and prog < 0:
+                return  # 屏蔽 retry 期间的错误上报, 避免污染 task.progress
+            if callback is not None:
+                callback(prog, msg)
+
         def _process_one(idx, img_binary):
-            try:
-                text = picture_vision_llm_chunk(
-                    binary=img_binary,
-                    vision_model=self.vision_model,
-                    prompt=vision_llm_describe_prompt(page=idx + 1),
-                    callback=callback,
-                )
-            except Exception as e:
-                # 单 page 失败不影响其他 page; 跟原 for 行为对齐 (原代码 text="" 时跳过 append)
-                logging.warning(f"VisionParser page {idx + 1} failed: {e}")
-                text = ""
-            return idx, text
+            # qh-fork(2026-05-15): 单 page OCR 重试 3 次, 退避 1s/2s/4s。
+            # picture_vision_llm_chunk 内部 catch 异常后 callback(-1, err) + 返回 ""。
+            # 用 _silent_retry_callback 包住, 让 retry 期间的 -1 不到达 task.progress。
+            # 真 3 次都失败 → text="", 走原"丢 page"逻辑, 但 task.progress 留给整体流程决定。
+            last_err = None
+            for retry in range(3):
+                try:
+                    text = picture_vision_llm_chunk(
+                        binary=img_binary,
+                        vision_model=self.vision_model,
+                        prompt=vision_llm_describe_prompt(page=idx + 1),
+                        callback=_silent_retry_callback,
+                    )
+                    if text:
+                        return idx, text
+                    # text == "" 但没 exception (tiny image 跳过 / 异常被 vision_llm_chunk 吞掉)
+                    last_err = "empty text from VLM"
+                except Exception as e:
+                    # vision_llm_chunk 现版本不抛, 保留 except 防御未来代码改动
+                    last_err = e
+                # 最后一次不再 sleep
+                if retry < 2:
+                    time.sleep(1 << retry)  # 1s, 2s, (4s 略掉因 break)
+            logging.warning(f"VisionParser page {idx + 1} failed after 3 retries: {last_err}")
+            return idx, ""
 
         # 收集要处理的 page (跳过 out-of-range), 保留原 for 循环的过滤语义
         page_jobs = [
@@ -2086,6 +2122,22 @@ class VisionParser(RAGFlowPdfParser):
 
         # 按 page 顺序排回去, 保证 all_docs 顺序跟 PDF 页序一致 (并发模式很关键)
         page_results.sort(key=lambda r: r[0])
+
+        # qh-fork(2026-05-15): 统计失败 page 数, 写入 progress_msg 让 UI 看得见。
+        # 之前所有失败被 silently 丢弃, doc 显示 DONE 但内容残缺无法察觉。
+        # 现在: progress_msg 末尾会显示 "FAILED N/M pages (need re-parse)",
+        # 用户在 UI 上点 doc 详情就能看到, 决定是否手动 cancel + 重跑。
+        failed_pages = [idx for idx, text in page_results if not text]
+        if failed_pages and kwargs.get("callback"):
+            n_fail = len(failed_pages)
+            n_total = len(page_results)
+            sample = ",".join(str(p + 1) for p in failed_pages[:10])
+            more = f" (and {n_fail - 10} more)" if n_fail > 10 else ""
+            kwargs["callback"](
+                None,  # 不动 progress (避免覆盖已有进度值, 由 caller decide DONE/FAIL)
+                f"WARN OCR failed {n_fail}/{n_total} pages; pages=[{sample}]{more}. "
+                f"Content from these pages is missing — consider re-parse this doc."
+            )
 
         all_docs = []
         for idx, text in page_results:

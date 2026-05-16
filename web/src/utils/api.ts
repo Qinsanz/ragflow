@@ -122,6 +122,11 @@ export default {
   setMeta: `${api_host}/document/set_meta`,
   updateDocumentTags: `${api_host}/document/update_tags`,
   bulkUpdateDocumentTags: `${api_host}/document/bulk_update_tags`,
+  // qh-fork(2026-05-16): 批量解析编排器
+  bulk_parse_start: `${api_host}/document/bulk_parse/start`,
+  bulk_parse_stop: `${api_host}/document/bulk_parse/stop`,
+  bulk_parse_status: `${api_host}/document/bulk_parse/status`,
+  bulk_parse_preview: `${api_host}/document/bulk_parse/preview`,
   updateDocumentExt: `${api_host}/document/update_ext`,
   bulkUpdateDocumentExt: `${api_host}/document/bulk_update_ext`,
   get_dataset_filter: `${api_host}/document/filter`,

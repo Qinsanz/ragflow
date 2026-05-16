@@ -180,10 +180,28 @@ function CheckboxFormMultiple({
   const getFilteredFilters = (originalFilters: FilterCollection[]) => {
     return originalFilters.map((filter) => {
       if (filter.canSearch && searchTerms[filter.field]) {
-        const filteredList = filterNestedList(
-          filter.list,
-          searchTerms[filter.field],
-        );
+        const term = searchTerms[filter.field];
+        const filteredList = filterNestedList(filter.list, term);
+        // qh-fork(2026-05-15): acceptCustomValues 开启时, 如果搜索输入在现有 list 里
+        // 找不到精确匹配 (按 id), 则把这个输入注入成一个虚拟选项,
+        // 用户勾选它就等价于"我要按这个自由输入的 tag 筛选"。
+        // 典型场景: tags / customer_tags 大 KB 数千唯一值, 前端只显示 top N。
+        if (filter.acceptCustomValues) {
+          const trimmed = term.trim();
+          const existsExact =
+            trimmed &&
+            filter.list.some(
+              (it) => it.id?.toString().toLowerCase() === trimmed.toLowerCase(),
+            );
+          if (trimmed && !existsExact) {
+            const customItem: FilterType = {
+              id: trimmed,
+              label: `+ ${trimmed}`,
+              count: undefined,
+            };
+            return { ...filter, list: [...filteredList, customItem] };
+          }
+        }
         return { ...filter, list: filteredList };
       }
       return filter;
