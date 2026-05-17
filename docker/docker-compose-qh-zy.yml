@@ -4,9 +4,9 @@
 # 激进性能配置 - 专用于大批量重跑解析任务 (zy = "增压" / 大批量场景)
 # 跑完批量任务后切回 docker-compose-qh.yml (默认稳定版)
 #
-# === 并发拓扑 (2026-05-16 事故恢复期, 96 → 24 路降并发) ===
-#   6 task_executor 进程 × 1 doc/进程 × 4 page/doc = 24 路 OCR 并发
-#   单卡负载 = 24 / 6 = 4 路 (大幅低于 vLLM 安全上限, 给端点留余量自愈)
+# === 并发拓扑 (2026-05-17 稳定档, 48 路) ===
+#   6 task_executor 进程 × 1 doc/进程 × 8 page/doc = 48 路 OCR 并发
+#   单卡负载 = 48 / 6 = 8 路 (实测 GPU util 平均 ~55% → 升档后预计 ~85%)
 #
 #   背景: 2026-05-16 06:05 fineserver OCR 集群整机宕机 ~7 小时, 根因是
 #   vLLM 60s 看门狗 (ENGINE_ITERATION_TIMEOUT_S) 在 96 路并发下被打穿,
@@ -14,16 +14,18 @@
 #   docs/qh/2026-05-16-deepseek-ocr2-fineserver-outage-v2.html §5.2。
 #
 # === 回拨路线 (按顺序, 不要跳) ===
-#   恢复期 (现在):  VOC=4 / MCT=1 / workers=6 = 24 路  ← 当前配置
-#   稳定 1 天后:    VOC=8 / MCT=1 / workers=6 = 48 路  (单卡 8 路)
-#   不要回到 96 路 — 那是事故前的配置, vLLM 看门狗 60s 必再撞墙。
-#   只有 fineserver 上把 VLLM_ENGINE_ITERATION_TIMEOUT_S 改到 1200s
-#   + 进程 while-loop 自愈 + auth-debug log 关掉之后, 才能考虑 48 → 96。
+#   恢复期:         VOC=4 / MCT=1 / workers=6 = 24 路  (2026-05-16 事故止血)
+#   稳定档 (现在):  VOC=8 / MCT=1 / workers=6 = 48 路  ← 当前配置 (2026-05-17 升档)
+#                  fineserver 前置条件已满足:
+#                    - VLLM_ENGINE_ITERATION_TIMEOUT_S = 1200s (60s → 1200s)
+#                    - auth-debug log 关闭 (base64 image 不再爆日志)
+#   高吞吐档:       VOC=8 / MCT=2 / workers=6 = 96 路  (单卡 16 路)
+#                  达到事故前并发, 需先在 48 路跑稳 1 天且 GPU util 不超 95%,
+#                  且 ragflow 容器单进程 RSS 监控 < 60GB (MCT=2 内存翻倍)。
 #
-# === 内存预估 (24 路恢复期版) ===
-#   ragflow 容器单独峰值 ~8 GB (单进程只 1 doc, 比 96 路时低很多)
-#   叠加同事 OCR 服务 (6 worker × ~30 GB RSS) 约 190 GB
-#   建议物理内存 ≥ 256 GB
+# === 内存预估 (48 路稳定档) ===
+#   ragflow 容器实测 ~30 GB (6 workers × 1 doc, VOC 仅影响 OCR 调用并发, 内存几乎不变)
+#   叠加同事 OCR 服务约 190 GB, fineserver 共置物理内存 515 GB, 富余充足
 #
 # === 前置条件 ===
 #   1. swappiness=1 或关 swap, 避免内存吃紧时拖死整机
@@ -57,10 +59,10 @@ services:
       - --enable-adminserver
       - --workers=6                  # 6 个 task_executor 进程, 对齐后端 GPU 数 (2026-05-14 由 8 改 6)
     environment:
-      - VISION_OCR_CONCURRENCY=4     # 8 → 4 (2026-05-16 事故恢复期): 单 doc 内 page 并发减半
-      - MAX_CONCURRENT_TASKS=1       # 2 → 1 (2026-05-16 事故恢复期): 单进程 1 doc 串行
-      # 总并发 = workers × MCT × VOC = 6 × 1 × 4 = 24 路 (恢复期), 单卡 4 路
-      # 稳定 1 天后回拨 48 路: VOC=8, MCT=1 (注释里有完整路线说明)
+      - VISION_OCR_CONCURRENCY=8     # 4 → 8 (2026-05-17 升稳定档): 单 doc 内 page 并发翻倍
+      - MAX_CONCURRENT_TASKS=1       # 保持 1: 单进程 1 doc 串行, 控制 worker RSS
+      # 总并发 = workers × MCT × VOC = 6 × 1 × 8 = 48 路 (稳定档), 单卡 8 路
+      # 跑稳 1 天且 GPU util < 95% 后, 可考虑 MCT=2 升 96 路高吞吐档
     ports:
       - "39080:80"
       - "39443:443"
