@@ -116,6 +116,7 @@ export interface IReferenceChunk {
   term_similarity: number;
   positions: number[];
   doc_type?: string;
+  ext_json?: string;
 }
 
 export interface IReference {

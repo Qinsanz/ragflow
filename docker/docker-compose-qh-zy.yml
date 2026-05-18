@@ -100,6 +100,10 @@ services:
       - /backup/qh-hotmount/cv_model.py:/ragflow/rag/llm/cv_model.py:ro
       # 批量解析 service (新文件, 必挂)
       - /backup/qh-hotmount/bulk_parse_service.py:/ragflow/api/db/services/bulk_parse_service.py:ro
+      # ext_json 透传到检索/对话 chunk: Dealer.search src 加 ext_tks + retrieval 拼 ext_json;
+      # chunks_format 给前端 IReferenceChunk 输出 ext_json (用于对话引用)
+      - /backup/qh-hotmount/search.py:/ragflow/rag/nlp/search.py:ro
+      - /backup/qh-hotmount/generator.py:/ragflow/rag/prompts/generator.py:ro
       # 前端 dist 热挂载 (npm build → tar -czf → scp 替换 /backup/qh-hotmount/dist/ 即时生效)
       - /backup/qh-hotmount/dist:/ragflow/web/dist:ro
     env_file: .env

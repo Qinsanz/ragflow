@@ -108,7 +108,7 @@ class Dealer:
                        "doc_id", "page_num_int", "top_int", "create_timestamp_flt", "knowledge_graph_kwd",
                        "question_kwd", "question_tks", "doc_type_kwd",
                        "available_int", "content_with_weight", "mom_id", PAGERANK_FLD, TAG_FLD, "tag_kwd",
-                       "customer_tag_kwd"])
+                       "customer_tag_kwd", "ext_tks"])
         kwds = set([])
 
         qst = req.get("question", "")
@@ -521,6 +521,7 @@ class Dealer:
                 "positions": position_int,
                 "doc_type_kwd": chunk.get("doc_type_kwd", ""),
                 "mom_id": chunk.get("mom_id", ""),
+                "ext_json": chunk.get("ext_tks", "") or "",
             }
             if highlight and sres.highlight:
                 if id in sres.highlight:
