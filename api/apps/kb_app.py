@@ -38,7 +38,6 @@ from api.utils.api_utils import (
     server_error_response,
     get_data_error_result,
     validate_request,
-    not_allowed_parameters,
     get_request_json,
 )
 from common.misc_utils import thread_pool_exec
@@ -83,10 +82,26 @@ async def create():
 @manager.route('/update', methods=['post'])  # noqa: F821
 @login_required
 @validate_request("kb_id", "name")
-@not_allowed_parameters("id", "tenant_id", "created_by", "create_time", "update_time", "create_date", "update_date", "created_by")
 async def update():
     req = await get_request_json()
     update_dict = ensure_tenant_model_id_for_params(current_user.id, req)
+
+    # 白名单: 前端 (datasets 页面) 习惯把整条 KB 对象原样回传, 含 doc_num /
+    # chunk_num / token_num / create_time / created_by 等只读或审计字段.
+    # 静默 drop 非白名单字段, 避免:
+    #   1) 聚合统计字段被前端旧值覆盖, 跟实际 ES / chunks 状态不一致
+    #   2) 审计字段 (created_by / create_time / update_time) 被篡改
+    #   3) 任务状态字段 (graphrag_task_id / raptor_* / mindmap_*) 被误清空
+    # 老接口曾用 @not_allowed_parameters 黑名单硬拒, 改名等基础操作误伤面太大.
+    _ALLOWED_FIELDS = {
+        "kb_id", "name", "avatar", "language", "description",
+        "embd_id", "tenant_embd_id",
+        "permission", "similarity_threshold", "vector_similarity_weight",
+        "parser_id", "parser_config", "pagerank", "tag_id", "pipeline_id",
+        "connectors",
+    }
+    update_dict = {k: v for k, v in update_dict.items() if k in _ALLOWED_FIELDS}
+
     if not isinstance(update_dict["name"], str):
         return get_data_error_result(message="Dataset name must be string.")
     if update_dict["name"].strip() == "":
