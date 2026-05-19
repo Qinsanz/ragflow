@@ -104,6 +104,15 @@ services:
       # chunks_format 给前端 IReferenceChunk 输出 ext_json (用于对话引用)
       - /backup/qh-hotmount/search.py:/ragflow/rag/nlp/search.py:ro
       - /backup/qh-hotmount/generator.py:/ragflow/rag/prompts/generator.py:ro
+      # qh-fork (dual-queue-priority): 对话附件优先队列分流, KB 名匹配则 priority=1
+      # 入高优 stream. 一组三文件协同变更:
+      #   constants.py     : PRIORITY_QUEUE_KB_NAMES 常量 (env PRIORITY_QUEUE_KB_NAMES 覆盖)
+      #   redis_conn.py    : RedisDB.queue_length() XLEN 封装
+      #   system_app.py    : GET /v1/system/queue/status 暴露 priority_0/priority_1 长度
+      # 替换 maxkb4j 直读 redis 的方式, 详见 docs/qh/dual-queue-priority.md
+      - /backup/qh-hotmount/constants.py:/ragflow/common/constants.py:ro
+      - /backup/qh-hotmount/redis_conn.py:/ragflow/rag/utils/redis_conn.py:ro
+      - /backup/qh-hotmount/system_app.py:/ragflow/api/apps/system_app.py:ro
       # 前端 dist 热挂载 (npm build → tar -czf → scp 替换 /backup/qh-hotmount/dist/ 即时生效)
       - /backup/qh-hotmount/dist:/ragflow/web/dist:ro
     env_file: .env

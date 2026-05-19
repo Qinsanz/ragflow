@@ -27,9 +27,10 @@ from api.db import FileType
 from api.db.db_models import Task, Document, Knowledgebase, Tenant
 from api.db.services.common_service import CommonService
 from api.db.services.document_service import DocumentService
+from api.db.services.knowledgebase_service import KnowledgebaseService
 from common.misc_utils import get_uuid
 from common.time_utils import current_timestamp
-from common.constants import StatusEnum, TaskStatus
+from common.constants import StatusEnum, TaskStatus, PRIORITY_QUEUE_KB_NAMES
 from deepdoc.parser.excel_parser import RAGFlowExcelParser
 from rag.utils.redis_conn import REDIS_CONN
 from common import settings
@@ -387,6 +388,26 @@ def queue_tasks(doc: dict, bucket: str, name: str, priority: int):
             "to_page": 100000000,
             "begin_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+
+    # qh-fork(dual-queue-priority §3.2): 对话附件 KB 强制走 priority=1 高优队列
+    # 详见 docs/qh/dual-queue-priority.md
+    # 只在 priority=0 时分流: 已是 priority=1 的任务(目前上游无 caller,
+    # 但 rebase 后可能出现)不应被我们的分流逻辑覆盖。
+    if priority == 0:
+        kb_id = doc.get("kb_id")
+        if kb_id:
+            try:
+                ok, kb = KnowledgebaseService.get_by_id(kb_id)
+                if ok and kb and kb.name in PRIORITY_QUEUE_KB_NAMES:
+                    priority = 1
+                    logging.info(
+                        f"[chat-attach-priority] doc={doc.get('id')} kb={kb.name} promoted to priority=1"
+                    )
+            except Exception as e:
+                logging.warning(
+                    f"[chat-attach-priority] failed to resolve KB name for doc {doc.get('id')} "
+                    f"(kb_id={kb_id}): {e}. Falling back to priority=0."
+                )
 
     parse_task_array = []
 

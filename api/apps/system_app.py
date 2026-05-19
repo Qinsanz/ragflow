@@ -354,6 +354,43 @@ def rm(token):
         return server_error_response(e)
 
 
+@manager.route("/queue/status", methods=["GET"])  # noqa: F821
+@login_required
+def queue_status():
+    """
+    Get document parsing queue status (XLEN of priority streams).
+    ---
+    tags:
+      - System
+    security:
+      - ApiKeyAuth: []
+    responses:
+      200:
+        description: Queue status retrieved successfully.
+        schema:
+          type: object
+          properties:
+            queues:
+              type: object
+              properties:
+                priority_0:
+                  type: integer
+                  description: Pending count of the normal-priority stream (rag_flow_svr_queue).
+                priority_1:
+                  type: integer
+                  description: Pending count of the high-priority stream (rag_flow_svr_queue_1).
+    """
+    # qh-fork (dual-queue-priority): replaces maxkb4j-side direct Redis access for
+    # queueStatus(). Returns semantic priority levels, not raw stream keys, so
+    # downstream consumers don't depend on ragflow stream naming conventions.
+    try:
+        priority_0 = REDIS_CONN.queue_length(settings.get_svr_queue_name(0))
+        priority_1 = REDIS_CONN.queue_length(settings.get_svr_queue_name(1))
+        return get_json_result(data={"queues": {"priority_0": priority_0, "priority_1": priority_1}})
+    except Exception as e:
+        return server_error_response(e)
+
+
 @manager.route("/config", methods=["GET"])  # noqa: F821
 def get_config():
     """

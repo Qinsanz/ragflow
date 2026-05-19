@@ -14,6 +14,7 @@
 #  limitations under the License.
 #
 
+import os
 from enum import Enum, IntEnum
 from strenum import StrEnum
 
@@ -236,6 +237,13 @@ PAGERANK_FLD = "pagerank_fea"
 SVR_QUEUE_NAME = "rag_flow_svr_queue"
 SVR_CONSUMER_GROUP_NAME = "rag_flow_svr_task_broker"
 TAG_FLD = "tag_feas"
+
+# qh-fork: 对话附件优先队列分流 — KB 名匹配则强制 priority=1 入高优队列
+# 详见 docs/qh/dual-queue-priority.md (方案 Y: 复用 ragflow 已有 priority 双队列)
+# frozenset 表达常量语义 + 防误改;支持环境变量 PRIORITY_QUEUE_KB_NAMES 逗号分隔覆盖
+PRIORITY_QUEUE_KB_NAMES = frozenset(
+    os.getenv("PRIORITY_QUEUE_KB_NAMES", "_conv_attachments_").split(",")
+)
 
 
 MINERU_ENV_KEYS = ["MINERU_APISERVER", "MINERU_OUTPUT_DIR", "MINERU_BACKEND", "MINERU_SERVER_URL", "MINERU_DELETE_OUTPUT"]

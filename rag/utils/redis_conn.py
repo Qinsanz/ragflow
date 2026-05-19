@@ -522,6 +522,18 @@ class RedisDB:
                 self.__open__()
         return None
 
+    def queue_length(self, queue) -> int:
+        # qh-fork: expose XLEN for /v1/system/queue/status (replaces maxkb4j-side
+        # direct Redis access). Missing stream → XLEN returns 0, no reconnect noise.
+        try:
+            return int(self.REDIS.xlen(queue))
+        except Exception as e:
+            logging.warning(
+                "RedisDB.queue_length " + str(queue) + " got exception: " + str(e)
+            )
+            self.__open__()
+            return 0
+
     def delete_if_equal(self, key: str, expected_value: str) -> bool:
         """
         Do following atomically:
