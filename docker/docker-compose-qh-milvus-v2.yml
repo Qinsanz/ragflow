@@ -1,0 +1,106 @@
+# 新 Milvus v2 — 平行重建版本 (跟 docker-compose-qh-milvus.yml 完全隔离)
+#
+# 背景: 2026-05-18 ragflow-milvus standalone 出现 cgroup OOM + 脏 segment churn 三连故障,
+#       详见 docs/qh/2026-05-18-milvus-standalone-churn-recovery.md
+#       决定平行起新 milvus 干净实例, 老的保留一周观察后清理
+#       完整运维流程见 docs/qh/2026-05-18-es-milvus-upgrade-runbook.md
+#
+# 跟仓库 docker-compose-qh-milvus.yml 的核心区别:
+#   1. 顶层 name: ragflow-milvus-v2 — 独立 compose project, 老 project 任何操作不影响 v2
+#   2. service 名 / 容器名全部加 -v2 后缀
+#   3. 主机端口 29531/29092 (老的 29530/29090, 避撞)
+#   4. mem_limit=32g 硬编码 (仓库版默认 4g, 234 上实测撑不住), GOMEMLIMIT=10G 控 Go runtime
+#   5. 数据卷绝对路径 — /home/hoo/...(234 NVMe 路径), 不依赖 .env DATA_DIR
+#      ★ 在其他机器部署时务必改成本机 NVMe 实际路径, 不要放机械盘 (milvus 比 ES 更吃 IO)
+#   6. 加了 etcd / minio healthcheck (仓库版没有)
+#   7. user.yaml 挂载 milvus-user-v2.yaml (含全套生产 tuning + enableCompaction=true)
+#   8. minio console-address :9001 (仓库版是 :9090, 跟 monitor port 撞过)
+#
+# 共用 docker_ragflow 网络, ragflow 后端通过容器名 ragflow-milvus-v2:29530 访问
+
+name: ragflow-milvus-v2
+
+services:
+  milvus-qh-v2:
+    container_name: ragflow-milvus-v2
+    image: milvusdb/milvus:v2.4.12
+    command: ["milvus", "run", "standalone"]
+    ports:
+      - "29531:29530"          # 主机 29531 → 容器 29530 (user-v2.yaml proxy.port)
+      - "29092:9091"           # 主机 29092 → 容器 9091 (metrics/healthz)
+    volumes:
+      - /home/hoo/project/ragflow/data/milvus-v2:/var/lib/milvus
+      - ./milvus-user-v2.yaml:/milvus/configs/user.yaml:ro
+    environment:
+      - ETCD_ENDPOINTS=ragflow-milvus-etcd-v2:2379
+      - MINIO_ADDRESS=ragflow-milvus-minio-v2:9000
+      - MINIO_ACCESS_KEY_ID=rag_flow
+      - MINIO_SECRET_ACCESS_KEY=infini_rag_flow
+      - GOMEMLIMIT=10737418240
+    mem_limit: 32g
+    deploy:
+      resources:
+        limits:
+          memory: 32g
+    networks:
+      - ragflow
+    depends_on:
+      - milvus-etcd-v2
+      - milvus-minio-v2
+    restart: unless-stopped
+
+  milvus-etcd-v2:
+    container_name: ragflow-milvus-etcd-v2
+    image: quay.io/coreos/etcd:v3.5.16
+    command: etcd -advertise-client-urls=http://0.0.0.0:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd --auto-compaction-retention=1 --quota-backend-bytes=8589934592
+    volumes:
+      - /home/hoo/project/ragflow/data/milvus-etcd-v2:/etcd
+    # 注: 234 .env 里 MILVUS_*_MEM_* 写成了 self-ref (`VAR=${VAR:-1g}`), docker compose v2.40
+    # 不做递归展开, schema 解析报 "invalid suffix". 这里直接硬编码避开 .env 污染.
+    # 值跟 .env 默认 (1g/512m) 对齐, 后续若要升级直接改这两行, 不依赖 .env 变量.
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+        reservations:
+          memory: 512m
+    networks:
+      - ragflow
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "etcdctl endpoint health --endpoints=http://localhost:2379 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  milvus-minio-v2:
+    container_name: ragflow-milvus-minio-v2
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    command: minio server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: rag_flow
+      MINIO_ROOT_PASSWORD: infini_rag_flow
+    volumes:
+      - /home/hoo/project/ragflow/data/milvus-minio-v2:/data
+    # 同 etcd 段, 硬编码避开 .env self-ref. 值跟 .env 默认 (2g/512m) 对齐.
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+        reservations:
+          memory: 512m
+    networks:
+      - ragflow
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+networks:
+  ragflow:
+    name: docker_ragflow
+    external: true

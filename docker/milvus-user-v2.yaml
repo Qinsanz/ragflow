@@ -1,0 +1,47 @@
+# Milvus user-level config override (v2 — 平行重建版本)
+# Mounted to /milvus/configs/user.yaml, 优先级高于镜像内置 /milvus/configs/milvus.yaml.
+#
+# v2 跟仓库里 milvus-user.yaml (9 行简版) 的区别:
+#   - 全套生产 tuning, 出处见 docs/qh/2026-05-18-milvus-standalone-churn-recovery.md
+#   - 关键: session.ttl=600 (默认 60s, 启动期撑不过脏 segment 加载)
+#   - 关键: etcd.requestTimeout=30000 (默认 10000ms, 配合 ttl=600)
+#   - queryCoord 降低并发避免 OOM
+# v2 跟 234 fineserver 上 milvus-user.yaml (老 v1, 36 行) 的区别:
+#   - 仅 dataCoord.enableCompaction: false → true
+#     老的 standalone 早上 OOM 死循环留下 929 脏 segment, compaction 跑起来
+#     会让单进程 CPU 抢占, 触发 node ID churn (详见故障复盘 §2.3)
+#     v2 是干净实例, 没脏 segment, compaction 可以正常开
+#
+# 端口语义:
+#   proxy.port: 29530 — Milvus 内部监听 29530 (默认是 19530)
+#   宿主机映射在 compose 里设, v2 用 29531, v1 用 29530
+#   ragflow 后端在 docker 内通过容器名+29530 访问, .env 切到 v2 时容器内端口不变
+proxy:
+  port: 29530
+  http:
+    enable: true
+    port: 29530
+
+# 防止脏元数据加载超时自杀
+common:
+  session:
+    ttl: 600           # 默认 60s -> 600s，给恢复留 10 分钟
+    retentionDuration: 600
+
+etcd:
+  requestTimeout: 30000   # 默认 10000ms -> 30000ms
+
+queryCoord:
+  taskExecutionCap: 64    # 默认 256，降低并发避免 OOM/超时
+  channelTaskTimeout: 600000   # 默认 60s -> 600s
+  segmentTaskTimeout: 600000
+
+dataCoord:
+  segment:
+    expansionRate: 1.25     # 默认 1.25
+  enableCompaction: true              # v2 干净状态可以开 (跟老 milvus 区别: 老的脏 segment 多, 必须关)
+  enableGarbageCollection: true  # 启动期先关 GC
+
+queryNode:
+  scheduler:
+    receiveChanSize: 10240
