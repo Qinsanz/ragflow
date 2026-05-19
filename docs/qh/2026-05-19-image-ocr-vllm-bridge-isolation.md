@@ -1,13 +1,60 @@
 # ragflow 容器 → vllm 网络隔离 — 图片 OCR 超时
 
 > 日期: 2026-05-19
-> 状态: 🟡 未修复 (独立 ticket, 跟 2026-05-19 milvus 切换无关)
-> 业务影响: 图片解析 (`parser_id=picture`) 5 秒超时; 文字 PDF/Word + 检索功能完全 OK
-> 关联: [`2026-05-18-es-milvus-upgrade-runbook.md`](2026-05-18-es-milvus-upgrade-runbook.md) (今天发现这个问题, 但不是 milvus 切换引入的)
+> 状态: 🟡 fineserver 上未修复; **zy (rocky 234) 上是另一个 case, 跟 bridge 隔离无关** (见 §0)
+> 业务影响 (fineserver): 图片解析 (`parser_id=picture`) 5 秒超时
+> 业务影响 (zy): 图片解析能跑通但单 worker 吞吐慢, **决议先搁置**, 后续修好后重解析, PDF 不受影响
+> 关联: [`2026-05-18-es-milvus-upgrade-runbook.md`](2026-05-18-es-milvus-upgrade-runbook.md)
 
 ---
 
-## 1. 现象
+## 0. 两套环境分清楚 (2026-05-19 16:40 补)
+
+| 环境 | 主机 | 容器引擎 | CV LLM 端点 | 状态 |
+|---|---|---|---|---|
+| **fineserver** | 192.168.0.234 (fineserver) + ens15f3 192.168.2.158 | docker | 本机 vllm 192.168.2.158:7863 | 🔴 **bridge 隔离, 5s 超时** (见 §1-§5) |
+| **zy (中永测试)** | 192.168.0.234 (rocky FiberHome) | podman | dashscope (`qwen3-vl-plus@Tongyi-Qianwen`) 公网 8.140.217.18:443 | 🟢 链路通, 仅吞吐慢 |
+
+⚠️ 两台机器**主 IP 同样是 192.168.0.234**, 容易看混. 用 `hostnamectl` 区分:
+- fineserver: Ubuntu/Debian, docker, ens15f3 第二网卡 192.168.2.158
+- rocky/zy: Rocky Linux 9.7, podman, 仅 eno1, hostname=`rocky`
+
+### 0.1 zy 端实测结果 (2026-05-19 16:17-16:40)
+
+中永测试 KB (`91f8b5044f9c11f1ac0ad705cd5d23d8`) 所属租户 `418fca4226d111f199395fb59491fc26`
+- `img2txt_id = qwen3-vl-plus@Tongyi-Qianwen` (空 api_base → 走 dashscope 默认)
+- DB 里那行 `VLLM / deepseek-ocr2___VLLM / http://zy.yunds.cn:7870/v1` **没在这个租户的链路上**, 当前 TCP RST 但不影响业务
+
+样本 `25825433_2.jpg` (日式园林):
+```
+16:17:30 Task has been received.
+16:17:31 Page(1~100000001): Finish OCR
+16:17:31 Page(1~100000001): Use CV LLM to describe the picture.
+16:17:59 Page(1~100000001): CV LLM respond: This image depicts a serene, well ...
+16:18:00 Task done (29.54s)  chunk_num=1 ✓
+```
+
+整体 picture 文档统计 (查 `document.progress`):
+- 63 张 `progress=1` (完成)
+- 1924 张排队中 (progress 0.001-0.01, `progress_msg="4746 tasks are ahead in the queue..."`)
+- **0 张 ERROR/timeout** (没有任何超时记录)
+
+### 0.2 zy 吞吐瓶颈
+
+zy 当前 compose 是基本款 `docker-compose-qh.yml`, 没有套 repo 里 `docker-compose-qh-zy.yml` 那套增压配置:
+- task_executor **只 1 个进程** (pid 134, 没有 `--workers=N`)
+- `MAX_CONCURRENT_TASKS=2` (env), `VISION_OCR_CONCURRENCY` 未设
+- 实际并发 ~2 路, 单图 30-80s → 1924 张 picture 跑完需要十几小时
+
+### 0.3 决议 (2026-05-19)
+
+- 图片解析慢/排队**先放着不修**, PDF 解析正常进行
+- 后续如需提速, 套用 `docker-compose-qh-zy.yml` 的 6 worker × VOC 配置 (注意 dashscope qwen3-vl 并发额度)
+- 后续修好 (无论 fineserver bridge 还是 zy 加 workers) 之后, 把残留的 1924 张 picture **整批重解析** — 不需要任何手工干预, 它们 progress<1 直接走重解析即可
+
+---
+
+## 1. 现象 (fineserver)
 
 业务侧上传图片 (如 `25825433_2.jpg`, 60KB 日式园林无字图), 触发 ragflow `picture` parser, **5 秒后 timeout 失败**:
 
